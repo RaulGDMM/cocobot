@@ -1,0 +1,177 @@
+{
+  "models": {
+    "providers": {
+      "ollama": {
+        "baseUrl": "http://localhost:11434/v1",
+        "api": "openai-completions",
+        "apiKey": "ollama-local",
+        "models": [
+          {
+            "id": "glm-4.7-flash-optimized",
+            "name": "GLM 4.7 Flash Optimized",
+            "contextWindow": 109568,
+            "maxTokens": 8192
+          }
+        ]
+      }
+    }
+  },
+  "session": {
+    "dmScope": "per-channel-peer"
+  },
+  "messages": {
+    "ackReactionScope": "group-mentions"
+  },
+  "agents": {
+    "list": [
+      {
+        "id": "main",
+        "default": true,
+        "identity": {
+          "name": "Cocobot",
+          "emoji": "🥥"
+        },
+        "groupChat": {
+          "historyLimit": 50,
+          "mentionPatterns": ["@?[Cc]ocobot", "\\+?TU_NUMERO_AQUI"]
+        }
+      }
+    ],
+    "defaults": {
+      "maxConcurrent": 4,
+      "subagents": {
+        "maxConcurrent": 8
+      },
+      "compaction": {
+        "mode": "safeguard"
+      },
+      "blockStreamingBreak": "message_end",
+      "model": {
+        "primary": "ollama/glm-4.7-flash-optimized"
+      },
+      "sandbox": {
+        "mode": "all",
+        "browser": {
+          "allowHostControl": true
+        },
+        "docker": {
+          "image": "python:3.12-slim",
+          "network": "bridge",
+          "readOnlyRoot": false,
+          "env": {
+            "PATH": "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:/root/.local/bin",
+            "LANG": "C.UTF-8",
+            "GEMINI_API_KEY": "TU_GEMINI_API_KEY_AQUI",
+            "FAL_KEY": "TU_FAL_KEY_AQUI",
+            "OPENCLAW_GATEWAY": "ws://host.docker.internal:18789",
+            "OPENCLAW_TOKEN": "TU_GATEWAY_TOKEN_AQUI",
+            "NOTIFY_TO": "+TU_NUMERO_AQUI",
+            "GH_PAGES_TOKEN": "TU_GITHUB_TOKEN_AQUI",
+            "GH_PAGES_REPO": "TuUsuario/tu-repo",
+            "HA_URL": "http://host.docker.internal:8123",
+            "HA_TOKEN": "TU_HOME_ASSISTANT_TOKEN_AQUI"
+          },
+          "setupCommand": "pip install -q uv SpeechRecognition pydub Pillow google-genai static-ffmpeg requests websocket-client cryptography && python3 -c \"from static_ffmpeg import run; import os; ff,fp=run.get_or_fetch_platform_executables_else_raise(); os.path.exists('/usr/local/bin/ffmpeg') or os.symlink(ff,'/usr/local/bin/ffmpeg'); os.path.exists('/usr/local/bin/ffprobe') or os.symlink(fp,'/usr/local/bin/ffprobe')\" && ffprobe -version && uv --version"
+        }
+      }
+    }
+  },
+  "browser": {
+    "enabled": true,
+    "defaultProfile": "openclaw"
+  },
+  "gateway": {
+    "mode": "local",
+    "auth": {
+      "mode": "token",
+      "token": "TU_GATEWAY_TOKEN_AQUI"
+    },
+    "controlUi": {
+      "allowInsecureAuth": true
+    },
+    "port": 18789,
+    "bind": "lan",
+    "tailscale": {
+      "mode": "off",
+      "resetOnExit": false
+    }
+  },
+  "plugins": {
+    "entries": {
+      "whatsapp": {
+        "enabled": true
+      }
+    }
+  },
+  "channels": {
+    "whatsapp": {
+      "selfChatMode": false,
+      "responsePrefix": "[Cocobot]",
+      "blockStreaming": true,
+      "textChunkLimit": 30000,
+      "dmPolicy": "allowlist",
+      "allowFrom": [
+        "+TU_NUMERO_AQUI"
+      ],
+      "groupPolicy": "open",
+      "groups": {
+        "*": { "requireMention": true }
+      },
+      "ackReaction": {
+        "emoji": "👀",
+        "direct": true,
+        "group": "mentions"
+      }
+    }
+  },
+  "tools": {
+    "web": {
+      "search": {
+        "provider": "brave",
+        "apiKey": "TU_BRAVE_API_KEY_AQUI"
+      }
+    },
+    "sandbox": {
+      "tools": {
+        "allow": [
+          "whatsapp",
+          "message",
+          "group:web",
+          "browser",
+          "exec",
+          "write",
+          "read",
+          "image"
+        ],
+        "deny": [
+          "cron"
+        ]
+      }
+    }
+  },
+  "skills": {
+    "install": {
+      "nodeManager": "npm"
+    },
+    "entries": {
+      "nano-banana-pro": {
+        "apiKey": "TU_GEMINI_API_KEY_AQUI"
+      },
+      "veo-video": {
+        "env": {
+          "FAL_KEY": "TU_FAL_KEY_AQUI"
+        }
+      }
+    }
+  },
+  "wizard": {
+    "lastRunAt": "2026-02-06T15:46:35.294Z",
+    "lastRunVersion": "2026.2.3-1",
+    "lastRunCommand": "onboard",
+    "lastRunMode": "local"
+  },
+  "meta": {
+    "lastTouchedVersion": "2026.2.3-1",
+    "lastTouchedAt": "2026-02-06T15:46:35.307Z"
+  }
+}

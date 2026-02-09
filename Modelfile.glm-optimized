@@ -1,0 +1,20 @@
+FROM glm-4.7-flash:latest
+
+# Optimized configuration for GLM 4.7 Flash (RTX 5090 32GB)
+# Based on Z.AI recommendations and community best practices
+
+# Context window - 107K (tuning to fit 100% in 32GB VRAM)
+PARAMETER num_ctx 109568
+
+# Optimal sampling parameters for general use
+PARAMETER temperature 1.0
+PARAMETER top_p 0.95
+PARAMETER top_k 2
+PARAMETER repeat_penalty 1.0
+
+# Performance settings
+PARAMETER num_predict 8192
+PARAMETER num_thread 8
+
+# GPU offloading - load ALL layers to GPU
+PARAMETER num_gpu -1

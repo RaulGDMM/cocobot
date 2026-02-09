@@ -1,0 +1,45 @@
+# Archivos generados por el agente
+agent_sandbox_linked/imagenes/
+agent_sandbox_linked/media/
+agent_sandbox_linked/videos/
+agent_sandbox_linked/audio/
+agent_sandbox_linked/memory/
+agent_sandbox_linked/notas/
+agent_sandbox_linked/Work/
+agent_sandbox_linked/workspace/
+agent_sandbox_linked/.cache/
+agent_sandbox_linked/.device-identity.json
+
+# Logs y temporales
+*.log
+*.stackdump
+nul
+gateway.log
+test_*.log
+
+# Archivos de desarrollo/prueba
+agent_sandbox_linked/docs/
+agent_sandbox_linked/scripts/
+agent_sandbox_linked/skills/
+agent_sandbox_linked/html/
+
+# Archivos generados
+agent_sandbox_linked/=0.5.0
+agent_sandbox_linked/*.png
+agent_sandbox_linked/*.mp4
+
+# Node modules (si los hubiera)
+node_modules/
+
+# Credenciales y datos sensibles (NUNCA subir)
+# Estos están en C:\Users\Raúl\.openclaw\ pero por seguridad los listamos:
+credentials/
+sessions/
+sandboxes/
+*.jsonl
+*.lock
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
+desktop.ini
