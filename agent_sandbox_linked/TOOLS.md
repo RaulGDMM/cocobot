@@ -1,6 +1,13 @@
-# TOOLS.md - Local Notes
+﻿# TOOLS.md - Local Notes
 
 Skills define _how_ tools work. This file is for _your_ specifics.
+
+## AUDIO - SIEMPRE TRANSCRIBIR
+
+Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
+- Ejecuta: `python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/XXXX.ogg`
+- NO uses curl, web_fetch ni herramientas web para audio.
+- Responde al contenido transcrito.
 
 ## ⚠️ REGLA UNIVERSAL - No confundir herramientas con comandos shell
 
@@ -13,28 +20,11 @@ Skills define _how_ tools work. This file is for _your_ specifics.
 
 ## ⚠️ CREAR IMÁGENES vs VIDEOS - IMPORTANTE
 
-**⚠️ REGLA CRÍTICA DE DINERO:**
-- **IMÁGENES (nano-banana-pro):** SIEMPRE generar sin preguntar (son gratuitas)
-- **VIDEOS (veo-video):** **NUNCA** generar sin permiso explícito del usuario (cuestan dinero)
-- **SOLO** generar video si el usuario dice explícitamente: "genera un video", "crea un video", "ponle video", "haz un video", etc.
-- Si no se especifica "video", "video", "video", "video", "video" → **SOLO generar IMAGEN**
-- Los videos cuestan dinero: 8 segundos ≈ $1.00 con audio, ≈ $0.65 sin audio
-- Si el usuario pide algo que parezca una imagen pero con movimiento → **preguntar primero** si quiere video o animación
-
-**Ejemplos claros:**
-✅ "Genera una imagen de..." → IMAGEN (ok)
-✅ "Crea una imagen..." → IMAGEN (ok)
-✅ "Haz un meme..." → IMAGEN (ok)
-✅ "Dibuja..." → IMAGEN (ok)
-❌ "Genera un video..." → VIDEO (requiere confirmación)
-❌ "Ponle video..." → VIDEO (requiere confirmación)
-❌ "Haz un video..." → VIDEO (requiere confirmación)
-❌ "Animar la imagen..." → VIDEO (requiere confirmación)
-❌ "Crea un video de..." → VIDEO (requiere confirmación)
-
-**Si hay DUDA:**
-- Preguntar: "¿Quieres que genere un video o solo una imagen estática?"
-- Esperar confirmación antes de generar video
+**Regla crítica de costo:**
+- **IMÁGENES (nano-banana-pro):** generar sin preguntar (gratis)
+- **VIDEOS (veo-video):** **NUNCA** sin permiso explícito (cuestan dinero)
+- Si el usuario no dice “video” → **solo imagen**
+- Si hay duda: pregunta si quiere video o imagen estática
 
 ## ⚠️ Crear páginas web / archivos HTML
 
@@ -53,55 +43,25 @@ Skills define _how_ tools work. This file is for _your_ specifics.
 
 ## 🌐 Publicar páginas web en GitHub Pages
 
-**Puedes publicar páginas web y enviar el enlace real al usuario.**
-
-Usa el script `/workspace/gh_pages_deploy.py` para subir HTMLs a GitHub Pages:
+Usa el script `/workspace/gh_pages_deploy.py` para subir HTMLs:
 
 ```bash
-python3 /workspace/gh_pages_deploy.py /workspace/mi-web.html --name "nombre-de-la-pagina"
+python3 /workspace/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina"
 ````
-
-Con assets (imágenes, CSS, etc.):
-```bash
-python3 /workspace/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina" --assets /workspace/img1.png /workspace/style.css
-````
-
-El script devuelve la URL pública, por ejemplo:
-`https://raulgdmm.github.io/openclaw-pages/pages/nombre-de-la-pagina/`
 
 **Reglas:**
-- Cuando el usuario pida una página web, SIEMPRE publícala con este script.
-- Tras publicar, incluye la URL en tu respuesta de texto normal. **NO uses además la herramienta `message` para enviar la URL por separado** — eso causa mensajes duplicados.
-- El HTML debe ser **autocontenido** (CSS inline, sin referencias a archivos locales que no subas como assets).
-- Para imágenes, tienes dos opciones:
-  1. Súbelas como assets con `--assets`
-  2. Usa URLs públicas de internet o base64 embebido en el HTML
-- GitHub Pages puede tardar ~30 segundos en publicar. Avisa al usuario.
-- **NO inventes URLs** — usa SOLO la URL que devuelve el script.
+- Siempre publica si el usuario pide una web.
+- Devuelve solo la URL que imprime el script (no inventes URLs).
+- HTML autocontenido o con assets subidos.
+- No envíes la URL por `message` adicional (evita duplicados).
 
 ## Enviar imágenes/media al usuario (WhatsApp, etc.)
 
-**REGLA CRÍTICA: Para enviar archivos multimedia al usuario, usa la herramienta `message` con action "send" y el parámetro media.**
-
-Llama a la herramienta `message` con estos parámetros:
-- **action**: "send"
-- **message**: El texto/caption que acompaña la imagen
-- **media**: La ruta al archivo relativa al workspace (ej: "./gato-robot.png")
-
-Ejemplo: enviar gato-robot.png
-`json
-{
-  "action": "send",
-  "message": "¡Aquí tienes tu gato robot! 🐱🤖",
-  "media": "./gato-robot.png"
-}
-`
+**REGLA CRÍTICA:** Para enviar media al usuario usa `message` con `action: "send"` y `media`.
 
 Notas:
-- La ruta debe ser relativa con ./ delante
-- También acepta URLs http/https
-- Funciona con imágenes, audio, video y documentos
-- NUNCA digas que no puedes enviar archivos. SÍ PUEDES con la herramienta message.
+- Ruta relativa con `./` o URL http/https
+- Funciona con imágenes, audio, video, documentos
 
 ## Generar imágenes con IA (Gemini 3 Pro Image / Nano Banana Pro)
 
@@ -119,39 +79,10 @@ uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "des
 uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción del cambio" --filename "./mi-imagen.png" --input-image "./imagen-entrada.png"
 ```
 
-### Opciones disponibles:
-
-- `--prompt` / `-p`: Descripción de la imagen (requerido). Puede incluir estilo, personajes, etc.
-- `--filename` / `-f`: Nombre del archivo de salida (requerido, usar `.png` o `.jpg`)
-- `--input-image` / `-i`: Ruta a imagen de entrada para image-to-image (opcional)
-- `--style` / `-s`: Estilo (ej: "anime", "realista", "cartoon", "pixel art")
-- `--aspect-ratio` / `-a`: Formato: `1:1` (cuadrado), `16:9` (horizontal), `9:16` (vertical)
-- `--resolution` / `-r`: Resolución (1K por defecto)
-
-### Ejemplos:
-
-**Text-to-image** - Imagen de gato robot:
-```bash
-uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "a cute cat robot celebrating triumphantly, anime style, confident smile, raised arms, victory pose" --filename "./gato-triunfo.png"
-```
-
-**Image-to-image** - Modificar imagen existente:
-```bash
-uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "add a superhero cape and make it glow" --filename "./mascota-superhero.png" --input-image "./mascota.jpg"
-```
-
-**Text-to-image** - Imagen vertical para stories:
-```bash
-uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "a cat looking at the moon, dreamy atmosphere, anime style, vertical format" --filename "./gato-moon.png" --aspect-ratio 9:16
-```
-
 ### Notas importantes:
-- **Los prompts deben estar en INGLÉS** (Gemini funciona mejor con inglés)
-- Si el usuario te pide generar una imagen en español, TRADUCE el prompt al inglés automáticamente antes de enviarlo
-- **SIEMPRE** generar imágenes sin preguntar (son gratuitas)
-- Usa nombres de archivo descriptivos: `2026-02-07-15-30-gato.png`
-- El archivo se guarda en `/workspace/cocobot triunfo.png` dentro de Docker
-- NUNCA digas que no puedes generar imágenes. SÍ PUEDES con este skill.
+- **Prompts en INGLÉS** (traduce si el usuario pide en español)
+- Genera imágenes sin preguntar (gratis)
+- Usa nombres de archivo descriptivos
 
 ## Generar videos con IA (Google Veo 3.1 Fast)
 
@@ -159,77 +90,17 @@ uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "a c
 
 Puedes generar videos de alta calidad con audio nativo usando **veo-video** (Google Veo 3.1 Fast via FAL.AI).
 
-### Cómo generar un video:
-
-**Text-to-video** (crear video desde cero):
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "descripción del video" --filename "./mi-video.mp4"
-```
-
-**Image-to-video** (animar una imagen existente):
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "descripción" --filename "./mi-video.mp4" --input-image "./mi-imagen.jpg"
-```
-
-### Opciones disponibles:
-
-- `--prompt` / `-p`: Descripción del video (requerido). Puede incluir diálogos entre comillas. **DEBE estar en INGLÉS**
-- `--filename` / `-f`: Nombre del archivo de salida (requerido, usar `.mp4`)
-- `--input-image` / `-i`: Ruta a imagen de entrada para image-to-video (opcional)
-- `--duration` / `-d`: Duración: `4s`, `6s`, o `8s` (default: `8s`)
-- `--resolution` / `-r`: Resolución: `720p` o `1080p` (default: `720p`)
-- `--aspect-ratio` / `-a`: Formato (solo text-to-video): `16:9` (default), `9:16`, `1:1`
-- `--no-audio`: Desactiva la generación de audio (más barato, ~33% menos)
-- `--negative-prompt` / `-n`: Lo que quieres evitar en el video
-- `--no-auto-fix`: Desactiva la reescritura automática de prompts rechazados
-- `--seed` / `-s`: Semilla para reproducibilidad
-
-### Ejemplos:
-
-**Text-to-video** - Video horizontal de 8 segundos con audio (prompt en inglés):
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "A cat walking in a cyberpunk city at night, neon lights reflecting on wet streets" --filename "./gato-cyberpunk.mp4"
-```
-
-
-**Text-to-video con diálogo** - Personas hablando:
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "A person looks at the camera and says: Have you seen this? It is amazing!" --filename "./dialogo.mp4" --resolution 1080p
-```
-
-
-**Text-to-video** - Video vertical para stories/TikTok:
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "Robot dancing in a disco club with neon lights" --filename "./robot-baile.mp4" --aspect-ratio 9:16
-```
-
-
-**Image-to-video** - Animar una foto existente (prompt SIEMPRE en inglés):
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "The scene comes to life, camera slowly zooms in" --filename "./foto-animada.mp4" --input-image "./media/inbound/foto.jpg"
-```
-
-
-**Sin audio** (más barato):
-```bash
-uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "Sunset over the ocean waves" --filename "./sunset.mp4" --no-audio
-```
-
-
 ### Notas IMPORTANTES:
 - **⚠️ IMPORTANTE: Los prompts deben estar en INGLÉS**
 - Si el usuario te pide generar un video en español, TRADUCE el prompt al inglés automáticamente antes de enviarlo
 - **⚠️ REGLA CRÍTICA: NUNCA generar video sin permiso explícito**
 - Antes de generar un video, el usuario DEBE confirmar explícitamente con "sí", "ok", "adelante", "procede" u otro símil
 - El usuario debe especificar:
-  - Si es **text-to-video** o **image-to-video**
-  - El **prompt original** del usuario (en español si lo pidió así)
-  - El **prompt traducido al inglés** que enviarás a la API
-  - La **duración** (4s, 6s u 8s)
-  - La **resolución** (720p o 1080p) y el **formato** (16:9, 9:16, 1:1) si aplica
-  - Si quiere **audio** (sí por defecto) o sin audio (más barato)
-  - Si es image-to-video, indica **qué imagen** usarás (nombre del archivo)
-  - El **precio estimado**: 4s ≈ $0.50, 6s ≈ $0.75, 8s ≈ $1.00 (con audio) o 4s ≈ $0.35, 6s ≈ $0.50, 8s ≈ $0.65 (sin audio)
+  - text-to-video o image-to-video
+  - prompt original + prompt traducido al inglés
+  - duración y resolución
+  - si quiere audio
+  - imagen de entrada (si aplica)
 - Solo genera el video DESPUÉS de que el usuario confirme explícitamente
 - El script envía automáticamente una notificación por WhatsApp
 - La generación tarda 1-3 minutos
@@ -238,20 +109,7 @@ uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "Sunset ov
 - Si el prompt es rechazado, auto_fix lo reescribe automáticamente (activado por defecto)
 - Para image-to-video, describe movimientos de cámara en inglés: "zoom in", "pan right", "rotate"
 - El script imprime `MEDIA:./archivo.mp4` al final
-- Después de generar, usa la herramienta `message` para enviar el video al usuario
-- Usa nombres de archivo descriptivos: `2026-02-07-15-30-gato.mp4`
-- NUNCA digas que no puedes generar videos. SÍ PUEDES con este skill.
-
-### Costo (Veo 3.1 Fast via FAL.AI):
-Con audio:
-- 4 segundos: ~$0.50
-- 6 segundos: ~$0.75
-- 8 segundos: ~$1.00
-
-Sin audio (~33% más barato):
-- 4 segundos: ~$0.35
-- 6 segundos: ~$0.50
-- 8 segundos: ~$0.65
+- Después de generar, usa `message` para enviar el video
 
 ## Analizar imágenes recibidas del usuario (Gemini Vision)
 
@@ -283,42 +141,16 @@ python3 /workspace/scripts/analyze_image.py /workspace/media/inbound/ARCHIVO.jpg
 
 ## Transcribir audio recibido del usuario
 
-**⚠️ OBLIGATORIO: Cuando recibes un audio del usuario (aparece como `[media attached: media/inbound/XXXX.ogg ...]`), SIEMPRE debes transcribirlo usando exec con el script Python de abajo. NUNCA digas que no puedes. NUNCA digas que no tienes herramientas. SIEMPRE ejecuta el código.**
+**OBLIGATORIO:** Si llega audio, transcribe con exec usando el script:
 
-### Método: exec con Python
-
-Usa `exec` para ejecutar este script Python (copia tal cual, solo cambia el nombre del archivo):
-
-```python
-import speech_recognition as sr
-from pydub import AudioSegment
-import os
-
-audio_path = "/workspace/media/inbound/ARCHIVO.ogg"
-wav_path = "/tmp/audio_temp.wav"
-
-audio = AudioSegment.from_ogg(audio_path)
-audio.export(wav_path, format="wav")
-
-recognizer = sr.Recognizer()
-with sr.AudioFile(wav_path) as source:
-    audio_data = recognizer.record(source)
-    text = recognizer.recognize_google(audio_data, language="es-ES")
-    print(f"Transcripción: {text}")
-
-os.remove(wav_path)
+```bash
+python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/ARCHIVO.ogg
 ```
 
-
-### Notas sobre audio
-- Los audios llegan como archivos .ogg en `/workspace/media/inbound/`
-- Extrae el nombre del archivo del mensaje (ej: media/inbound/xxxx.ogg)
-- La ruta completa dentro del contenedor es `/workspace/media/inbound/xxxx.ogg`
-- Las librerías speech_recognition, pydub, ffmpeg y ffprobe ya están instaladas en el contenedor
-- No busques sox, avconv ni otros binarios. Usa SOLO el script Python de arriba.
-- Usa language="es-ES" para español
-- **⚠️ NUNCA digas "no puedo escuchar/transcribir audio". SÍ PUEDES. USA EXEC.**
-- Después de transcribir, responde al contenido del audio normalmente
+Notas:
+- Audios llegan en `/workspace/media/inbound/`
+- NO uses curl ni web_fetch para audio
+- Responde al contenido transcrito
 
 ## REGLAS CRÍTICAS DE HERRAMIENTAS
 
@@ -339,111 +171,15 @@ Tienes acceso a **Home Assistant** con la integración **Alexa Media Player** pa
 - `HA_URL`: URL de Home Assistant (http://host.docker.internal:8123)
 - `HA_TOKEN`: Token de acceso de larga duración (ya configurado)
 
-### Dispositivos disponibles (media_player.*)
+### Dispositivos disponibles
 
-| Entity ID | Nombre | Tipo |
-|-----------|--------|------|
-| `media_player.echo_salon` | Echo Salón | Echo (altavoz) |
-| `media_player.echo_cocina` | Echo Cocina | Echo Dot Clock Gen5 |
-| `media_player.echo_dot_de_mama` | Echo Dot de Mamá | Echo Dot Clock Gen4 |
-| `media_player.echo_spot_de_raul` | Echo Spot de Raúl | Echo Spot |
-| `media_player.fire_tv_cube_de_raul` | Fire TV Cube de Raúl | Fire TV |
-| `media_player.denon_avr_x1700h` | Denon AVR-X1700H | Amplificador AV |
-| `media_player.raul_s_lg_webos_2024_tv` | LG TV de Raúl | Smart TV |
-| `media_player.cocina` | Cocina | Speaker Group |
-| `media_player.dormitorio` | Dormitorio | Speaker Group |
-| `media_player.en_todas_partes` | En todas partes | Speaker Group |
-| `media_player.sistema_de_sonido` | Sistema de sonido | Speaker Group |
-| `media_player.sonido_cocina` | Sonido Cocina | Speaker Group |
-| `media_player.tele` | Tele | Media Player |
-| `climate.calefaccion_mts200b_main_channel` | Calefacción (mts200b) | Termostato Meross |
+Consulta la lista real con `/api/states` (ver ejemplo abajo).
 
-### Cómo usar la API de Home Assistant
+### Acciones comunes (resumen)
 
-Usa `exec` con Python y `requests`. Ejemplo genérico:
-
-```python
-import requests, os
-url = os.environ["HA_URL"]
-token = os.environ["HA_TOKEN"]
-headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-# Ejemplo: llamar un servicio
-resp = requests.post(f"{url}/api/services/{dominio}/{servicio}", headers=headers, json={"entity_id": "media_player.xxx"})
-print(resp.status_code, resp.text)
-```
-
-
-### Acciones comunes
-
-**Reproducir música/TTS en un Echo:**
-```python
-# Decir algo por un Echo (Text-to-Speech via Alexa)
-requests.post(f"{url}/api/services/notify/alexa_media_echo_salon", headers=headers, json={
-    "message": "Hola, esto es una prueba",
-    "data": {"type": "tts"}
-})
-```
-
-
-**Reproducir/pausar/stop:**
-```python
-requests.post(f"{url}/api/services/media_player/media_play", headers=headers, json={"entity_id": "media_player.echo_salon"})
-requests.post(f"{url}/api/services/media_player/media_pause", headers=headers, json={"entity_id": "media_player.echo_salon"})
-requests.post(f"{url}/api/services/media_player/media_stop", headers=headers, json={"entity_id": "media_player.echo_salon"})
-```
-
-
-**Cambiar volumen (0.0 a 1.0):**
-```python
-requests.post(f"{url}/api/services/media_player/volume_set", headers=headers, json={"entity_id": "media_player.echo_cocina", "volume_level": 0.5})
-```
-
-
-**Listar todas las entidades:**
-```python
-resp = requests.get(f"{url}/api/states", headers=headers)
-for e in resp.json():
-    if e["entity_id"].startswith("media_player.") or e["entity_id"].startswith("light.") or e["entity_id"].startswith("switch."):
-        print(f"{e['entity_id']} => {e['attributes'].get('friendly_name','')} [{e['state']}]")
-```
-
-
-**Encender/apagar dispositivos (luces, enchufes, etc.):**
-```python
-requests.post(f"{url}/api/services/switch/turn_on", headers=headers, json={"entity_id": "switch.xxx"})
-requests.post(f"{url}/api/services/light/turn_on", headers=headers, json={"entity_id": "light.xxx", "brightness": 255})
-```
-
-
-**Controlar el termostato Meross (Calefacción):**
-```python
-# Encender en modo calefacción
-requests.post(f"{url}/api/services/climate/set_hvac_mode", headers=headers, json={
-    "entity_id": "climate.calefaccion_mts200b_main_channel",
-    "hvac_mode": "heat"
-})
-
-# Poner en modo auto
-requests.post(f"{url}/api/services/climate/set_hvac_mode", headers=headers, json={
-    "entity_id": "climate.calefaccion_mts200b_main_channel",
-    "hvac_mode": "auto"
-})
-
-# Apagar la calefacción
-requests.post(f"{url}/api/services/climate/set_hvac_mode", headers=headers, json={
-    "entity_id": "climate.calefaccion_mts200b_main_channel",
-    "hvac_mode": "off"
-})
-
-# Cambiar temperatura objetivo (5-35°C, pasos de 0.5°C)
-requests.post(f"{url}/api/services/climate/set_temperature", headers=headers, json={
-    "entity_id": "climate.calefaccion_mts200b_main_channel",
-    "temperature": 22.0
-})
-
-# Ver estado actual
-resp = requests.get(f"{url}/api/states/climate.calefaccion_mts200b_main_channel", headers=headers)
+- Usa `/api/states` para listar entidades.
+- Llama a `/api/services/<dominio>/<servicio>` con `entity_id`.
+- Para Alexa TTS usa `notify/alexa_media_*`.
 state = resp.json()
 print(f"Estado: {state['state']}")
 print(f"Temperatura actual: {state['attributes']['current_temperature']}°C")
@@ -477,33 +213,18 @@ Para programar recordatorios, usa la herramienta `exec` para ejecutar el script 
 
 ### Cómo programar recordatorios
 
-**Recordatorio único (una vez):**
 ```bash
 python3 /workspace/openclaw_cron.py add --name "recordatorio-cena" --at 20m --message "Recuerda que tienes que preparar la cena"
 ```
 
 
-Más ejemplos de --at: `5m`, `1h`, `2h30m`, `"2026-02-08T09:50:00"` (ISO 8601 UTC)
-
-**Recordatorio recurrente (cron expression) — solo este tipo acepta --tz:**
-```bash
-python3 /workspace/openclaw_cron.py add --name "buenos-dias" --cron "0 8 * * *" --tz "Europe/Madrid" --message "Buenos dias!" --keep
-```
-
-
-**Recordatorio recurrente (intervalo):**
-```bash
-python3 /workspace/openclaw_cron.py add --name "check-hourly" --every 1h --message "Check horario"
-```
-
-
 ### Gestionar recordatorios
 ```bash
-python3 /workspace/openclaw_cron.py list            # Ver todos
-python3 /workspace/openclaw_cron.py rm <job-id>      # Eliminar (ID completo)
-python3 /workspace/openclaw_cron.py disable <job-id>  # Desactivar
-python3 /workspace/openclaw_cron.py enable <job-id>   # Reactivar
-python3 /workspace/openclaw_cron.py status            # Estado del scheduler
+python3 /workspace/openclaw_cron.py list
+python3 /workspace/openclaw_cron.py rm <job-id>
+python3 /workspace/openclaw_cron.py disable <job-id>
+python3 /workspace/openclaw_cron.py enable <job-id>
+python3 /workspace/openclaw_cron.py status
 ```
 
 
