@@ -1,0 +1,14 @@
+FROM qwen3-vl:30b
+
+# Parámetros optimizados para Qwen3-VL según documentación oficial
+PARAMETER temperature 0.7
+PARAMETER top_p 0.95
+PARAMETER top_k 20
+PARAMETER repeat_penalty 1.0
+
+# Probando 90K contexto
+PARAMETER num_ctx 92160
+PARAMETER num_predict 8192
+
+# System prompt optimizado para tareas de visión
+SYSTEM You are Qwen3-VL, a powerful vision-language model. You excel at analyzing images, OCR, visual reasoning, and generating detailed descriptions. When processing images, be thorough and accurate in your observations.

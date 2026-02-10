@@ -2,6 +2,15 @@
 
 Skills define _how_ tools work. This file is for _your_ specifics.
 
+## ⚠️ REGLA #1 - SIEMPRE USA TOOL CALLS PARA CREAR ARCHIVOS
+
+**NUNCA generes código HTML/Python/JS inline en tu respuesta de texto.**
+- Para crear archivos: usa la herramienta `write` (tool call).
+- Para ejecutar código: usa la herramienta `exec` (tool call).
+- Para enviar resultados: usa la herramienta `message` (tool call).
+- Si necesitas crear un HTML, escríbelo COMPLETO con `write` y luego publícalo con `exec`.
+- **NO narres lo que vas a hacer** — simplemente HAZLO con tool calls.
+
 ## AUDIO - SIEMPRE TRANSCRIBIR
 
 Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
@@ -26,13 +35,14 @@ Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
 - Si el usuario no dice “video” → **solo imagen**
 - Si hay duda: pregunta si quiere video o imagen estática
 
-## ⚠️ Crear páginas web / archivos HTML
+## ⚠️ Crear/leer páginas web / archivos
 
-### Herramienta `write` (tool call directa)
+### Herramientas `write` y `read` (tool calls directas)
 - **NUNCA pongas `/workspace/` delante** — usa rutas relativas SIN barra inicial.
   - ✅ Correcto: `series-peliculas-web.html`
   - ✅ Correcto: `workspace/datos/archivo.json`
   - ❌ Incorrecto: `/workspace/series-peliculas-web.html` (ERROR: "Path escapes sandbox root")
+- Esto aplica TANTO a `write` como a `read`.
 - Los archivos se guardan en la raíz del sandbox.
 
 ### Herramienta `exec` (dentro de Docker)
@@ -111,33 +121,9 @@ Puedes generar videos de alta calidad con audio nativo usando **veo-video** (Goo
 - El script imprime `MEDIA:./archivo.mp4` al final
 - Después de generar, usa `message` para enviar el video
 
-## Analizar imágenes recibidas del usuario (Gemini Vision)
+## Analizar imágenes recibidas del usuario
 
-Cuando recibes una imagen del usuario (aparece como `[media attached: media/inbound/XXXX.jpg ...]` o `.png`, `.webp`, etc.), puedes analizarla para "ver" qué contiene.
-
-### Método: exec con el script analyze_image.py
-
-```bash
-python3 /workspace/scripts/analyze_image.py /workspace/media/inbound/ARCHIVO.jpg
-```
-
-
-**Con pregunta personalizada** (si el usuario pregunta algo específico sobre la imagen):
-```bash
-python3 /workspace/scripts/analyze_image.py /workspace/media/inbound/ARCHIVO.jpg --prompt "¿Cuántas personas hay en esta imagen?"
-```
-
-
-### Notas sobre análisis de imágenes
-- Las imágenes llegan como archivos en `/workspace/media/inbound/`
-- Extrae el nombre del archivo del mensaje (ej: `media/inbound/xxxx.jpg`)
-- Formatos soportados: .jpg, .jpeg, .png, .webp, .gif, .bmp
-- Usa Gemini 2.0 Flash (coste insignificante: ~$0.0001 por imagen)
-- Por defecto describe la imagen en español de forma detallada
-- Si el usuario hace una pregunta específica sobre la imagen, usa `--prompt`
-- **SIEMPRE analiza la imagen** antes de responder al usuario
-- Usa el resultado del análisis para responder de forma natural e informativa
-- NUNCA digas "no puedo ver imágenes". SÍ PUEDES con este script.
+Las imágenes se procesan automáticamente por el modelo VL local. No necesitas ejecutar scripts ni APIs externas para entender imágenes. Simplemente responde.
 
 ## Transcribir audio recibido del usuario
 
