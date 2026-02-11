@@ -15,6 +15,7 @@ Skills define _how_ tools work. This file is for _your_ specifics.
 
 Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
 - Ejecuta: `python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/XXXX.ogg`
+- Usa el servidor Whisper local (faster-whisper, CPU). No requiere internet.
 - NO uses curl, web_fetch ni herramientas web para audio.
 - Responde al contenido transcrito.
 
@@ -135,6 +136,8 @@ python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/ARCHIVO.
 
 Notas:
 - Audios llegan en `/workspace/media/inbound/`
+- El script llama al servidor Whisper local (faster-whisper medium, CPU)
+- 100% local, gratuito, sin internet
 - NO uses curl ni web_fetch para audio
 - Responde al contenido transcrito
 
@@ -147,7 +150,8 @@ Notas:
 
 ### Ejecución de Código
 - Usa `exec` para ejecutar Python u otros scripts.
-- El sandbox Docker tiene Python 3.12, ffmpeg, ffprobe, speech_recognition, pydub, google-genai (Gemini API), Pillow y requests instalados.
+- El sandbox Docker tiene Python 3.12, ffmpeg, ffprobe, Pillow y requests instalados.
+- La transcripción de audio usa un servidor Whisper local en el host (http://host.docker.internal:8787).
 
 ## Control del Hogar Inteligente (Home Assistant + Alexa)
 

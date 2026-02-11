@@ -5,7 +5,7 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
 # 1. Comprobar y arrancar Docker Desktop
-Write-Host "[1/3] Comprobando Docker Desktop..." -ForegroundColor Yellow
+Write-Host "[1/4] Comprobando Docker Desktop..." -ForegroundColor Yellow
 $dockerProcess = Get-Process "Docker Desktop" -ErrorAction SilentlyContinue
 
 if ($dockerProcess) {
@@ -37,7 +37,7 @@ else {
 Write-Host ""
 
 # 2. Comprobar y arrancar Ollama
-Write-Host "[2/3] Comprobando Ollama..." -ForegroundColor Yellow
+Write-Host "[2/4] Comprobando Ollama..." -ForegroundColor Yellow
 
 # Buscar el ejecutable de Ollama
 $ollamaExe = $null
@@ -91,8 +91,35 @@ if ($ollamaExe) {
 
 Write-Host ""
 
-# 3. Arrancar OpenClaw Gateway
-Write-Host "[3/3] Iniciando OpenClaw Gateway..." -ForegroundColor Yellow
+# 3. Arrancar servidor Whisper (transcripción de voz local)
+Write-Host "[3/4] Iniciando servidor Whisper local..." -ForegroundColor Yellow
+$whisperScript = Join-Path $PSScriptRoot "whisper-server.py"
+$whisperProcess = $null
+
+if (Test-Path $whisperScript) {
+    # Check if already running
+    $whisperRunning = $false
+    try { $null = Invoke-RestMethod -Uri "http://localhost:8787/health" -Method Get -TimeoutSec 2 -ErrorAction Stop; $whisperRunning = $true } catch {}
+
+    if ($whisperRunning) {
+        Write-Host "[OK] Servidor Whisper ya esta corriendo" -ForegroundColor Green
+    }
+    else {
+        $whisperProcess = Start-Process py -ArgumentList "-3.12", $whisperScript, "--model", "medium" -WindowStyle Hidden -PassThru
+        Write-Host "  Esperando a que Whisper inicie (PID: $($whisperProcess.Id))..." -ForegroundColor Gray
+        Start-Sleep -Seconds 2
+        Write-Host "[OK] Servidor Whisper iniciado (modelo se carga con primer audio)" -ForegroundColor Green
+    }
+}
+else {
+    Write-Host "[!] whisper-server.py no encontrado en $PSScriptRoot" -ForegroundColor Yellow
+    Write-Host "    Transcripcion de voz no disponible" -ForegroundColor Yellow
+}
+
+Write-Host ""
+
+# 4. Arrancar OpenClaw Gateway
+Write-Host "[4/4] Iniciando OpenClaw Gateway..." -ForegroundColor Yellow
 Write-Host "  Modo: VERBOSE + TOOL LOGGING" -ForegroundColor Gray
 Write-Host "  Presiona Ctrl+C para detener" -ForegroundColor Gray
 Write-Host ""
@@ -104,5 +131,18 @@ $env:DEBUG = "*"
 $env:OPENCLAW_LOG_LEVEL = "verbose"
 $env:OPENCLAW_TOOL_LOGGING = "true"
 $env:NODE_ENV = "development"
-npx openclaw gateway --verbose
+
+try {
+    npx openclaw gateway --verbose
+}
+finally {
+    # Cleanup: stop Whisper server when gateway exits
+    if ($whisperProcess -and -not $whisperProcess.HasExited) {
+        Write-Host ""
+        Write-Host "[cleanup] Deteniendo servidor Whisper (PID: $($whisperProcess.Id))..." -ForegroundColor Yellow
+        Stop-Process -Id $whisperProcess.Id -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Servidor Whisper detenido. RAM liberada." -ForegroundColor Green
+    }
+    Write-Host "[OK] Todo limpio. Hasta luego!" -ForegroundColor Cyan
+}
 
