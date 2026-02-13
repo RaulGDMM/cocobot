@@ -1,6 +1,6 @@
 ﻿# TOOLS.md - Local Notes
 
-Skills define _how_ tools work. This file is for _your_ specifics.
+Skills define _how_ tools work. This file is _your_ specifics.
 
 ## ⚠️ REGLA #1 - SIEMPRE USA TOOL CALLS PARA CREAR ARCHIVOS
 
@@ -33,10 +33,10 @@ Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
 **Regla crítica de costo:**
 - **IMÁGENES (nano-banana-pro):** generar sin preguntar (gratis)
 - **VIDEOS (veo-video):** **NUNCA** sin permiso explícito (cuestan dinero)
-- Si el usuario no dice “video” → **solo imagen**
+- Si el usuario no dice "video" → **solo imagen**
 - Si hay duda: pregunta si quiere video o imagen estática
 
-## ⚠️ Crear/leer páginas web / archivos
+## ⚠️ CREAR/LEER PÁGINAS WEB / ARCHIVOS
 
 ### Herramientas `write` y `read` (tool calls directas)
 - **NUNCA pongas `/workspace/` delante** — usa rutas relativas SIN barra inicial.
@@ -48,16 +48,16 @@ Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
 
 ### Herramienta `exec` (dentro de Docker)
 - Aquí SÍ usas rutas absolutas con `/workspace/`:
-  - ✅ `python3 /workspace/gh_pages_deploy.py /workspace/mi-web.html`
+  - ✅ `python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html`
   - ✅ `cat /workspace/mi-archivo.html`
 - Un archivo creado con `write` como `mi-web.html` aparece en Docker como `/workspace/mi-web.html`.
 
 ## 🌐 Publicar páginas web en GitHub Pages
 
-Usa el script `/workspace/gh_pages_deploy.py` para subir HTMLs:
+Usa el script `/workspace/scripts/gh_pages_deploy.py` para subir HTMLs:
 
 ```bash
-python3 /workspace/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina"
+python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina"
 ````
 
 **Reglas:**
@@ -85,15 +85,28 @@ Puedes generar imágenes de alta calidad usando **nano-banana-pro** (Gemini 3 Pr
 uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción de la imagen" --filename "./mi-imagen.png"
 ```
 
+
 **Image-to-image** (modificar una imagen existente):
 ```bash
 uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción del cambio" --filename "./mi-imagen.png" --input-image "./imagen-entrada.png"
 ```
 
+
 ### Notas importantes:
 - **Prompts en INGLÉS** (traduce si el usuario pide en español)
 - Genera imágenes sin preguntar (gratis)
 - Usa nombres de archivo descriptivos
+- **SIEMPRE organizar las imágenes generadas en `/workspace/imagenes/generadas/`**
+- Si la carpeta no existe, crearla con `mkdir -p /workspace/imagenes/generadas/`
+- Mover las imágenes con `mv /workspace/mi-imagen.png /workspace/imagenes/generadas/`
+- No dejar imágenes en la raíz del workspace
+
+## Crear páginas web
+
+**SIEMPRE organizar las páginas web en `/workspace/html/`**
+- Si la carpeta no existe, crearla con `mkdir -p /workspace/html/`
+- Mover las páginas con `mv /workspace/mi-web.html /workspace/html/`
+- No dejar páginas HTML en la raíz del workspace
 
 ## Generar videos con IA (Google Veo 3.1 Fast)
 
@@ -133,6 +146,7 @@ Las imágenes se procesan automáticamente por el modelo VL local. No necesitas 
 ```bash
 python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/ARCHIVO.ogg
 ```
+
 
 Notas:
 - Audios llegan en `/workspace/media/inbound/`
@@ -189,7 +203,7 @@ requests.post(f"{url}/api/services/media_player/play_media", headers=headers, js
 
 
 ### Notas importantes
-- **SIEMPRE** usa las variables de entorno `HA_URL` y `HA_TOKEN`, nunca hardcodees valores
+- **SIEMPRE** usa las variables de entorno `HA_URL` y `HA_TOKEN`, nunca hardcodeez valores
 - El usuario puede pedir cosas como: "pon música en el salón", "baja el volumen de la cocina", "di por Alexa que la cena está lista"
 - Si no sabes qué entidades existen, lista todas con `/api/states`
 - Los servicios disponibles se pueden consultar en `/api/services`

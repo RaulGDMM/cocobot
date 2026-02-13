@@ -127,10 +127,11 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
 Set-Location "C:\Users\Ra?l\AppData\Roaming\npm\node_modules\openclaw"
-$env:DEBUG = "*"
+# Only enable openclaw-related debug namespaces (DEBUG=* floods with babel/express/etc noise)
+$env:DEBUG = "openclaw:*"
 $env:OPENCLAW_LOG_LEVEL = "verbose"
 $env:OPENCLAW_TOOL_LOGGING = "true"
-$env:NODE_ENV = "development"
+$env:NODE_ENV = "production"
 
 try {
     npx openclaw gateway --verbose
