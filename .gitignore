@@ -10,6 +10,15 @@ agent_sandbox_linked/workspace/
 agent_sandbox_linked/.cache/
 agent_sandbox_linked/.device-identity.json
 
+# llama.cpp binarios (descargar por separado)
+llama-cpp/
+
+# Modelos GGUF (~63 GB, descargar por separado)
+models/
+
+# Modelfiles de Ollama (legacy, no necesarios con llama-server)
+Modelfile.*
+
 # Logs y temporales
 *.log
 *.stackdump
@@ -43,3 +52,6 @@ sandboxes/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Backups
+*.ollama-backup

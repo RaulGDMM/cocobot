@@ -36,55 +36,57 @@ else {
 
 Write-Host ""
 
-# 2. Comprobar y arrancar Ollama
-Write-Host "[2/4] Comprobando Ollama..." -ForegroundColor Yellow
+# 2. Comprobar y arrancar llama-server Router
+Write-Host "[2/4] Comprobando llama-server Router..." -ForegroundColor Yellow
 
-# Buscar el ejecutable de Ollama
-$ollamaExe = $null
-$possiblePaths = @(
-    "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe",
-    "$env:ProgramFiles\Ollama\ollama.exe",
-    "$env:USERPROFILE\AppData\Local\Programs\Ollama\ollama.exe"
-)
+$llamaServerExe = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
+$modelsDir       = Join-Path $PSScriptRoot "models"
+$modelsPreset    = Join-Path $PSScriptRoot "models.ini"
+$llamaPort       = 8086
 
-foreach ($path in $possiblePaths) {
-    if (Test-Path $path) {
-        $ollamaExe = $path
-        break
-    }
+if (-not (Test-Path $llamaServerExe)) {
+    Write-Host "[!] No se encuentra llama-server.exe" -ForegroundColor Red
+    Write-Host "    Ruta: $llamaServerExe" -ForegroundColor Yellow
 }
+else {
+    # Check if already running
+    $llamaRunning = $false
+    try { $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; $llamaRunning = $true } catch {}
 
-# Si no se encuentra en las rutas comunes, intentar con el comando 'ollama' del PATH
-if (-not $ollamaExe) {
-    try {
-        $ollamaCmd = Get-Command ollama -ErrorAction Stop
-        $ollamaExe = $ollamaCmd.Source
-    } catch {
-        Write-Host "[!] No se pudo encontrar Ollama instalado" -ForegroundColor Red
-        Write-Host "    Por favor, instala Ollama desde https://ollama.ai" -ForegroundColor Yellow
-    }
-}
-
-if ($ollamaExe) {
-    Write-Host "  Ollama encontrado en: $ollamaExe" -ForegroundColor Gray
-    
-    $ollamaProcess = Get-Process | Where-Object { $_.ProcessName -like "*ollama*" } | Select-Object -First 1
-
-    if ($ollamaProcess) {
-        Write-Host "[OK] Ollama ya esta corriendo (PID: $($ollamaProcess.Id))" -ForegroundColor Green
+    if ($llamaRunning) {
+        Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
     }
     else {
-        Write-Host "[X] Ollama no esta corriendo. Iniciando..." -ForegroundColor Red
-        $env:OLLAMA_KEEP_ALIVE = "1h"
-        Start-Process $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
-        Start-Sleep -Seconds 3
-        $ollamaOk = $false
-        try { $null = Invoke-RestMethod -Uri "http://localhost:11434/api/tags" -Method Get -TimeoutSec 5 -ErrorAction Stop; $ollamaOk = $true } catch {}
-        if ($ollamaOk) {
-            Write-Host "[OK] Ollama esta listo (KEEP_ALIVE=1h)" -ForegroundColor Green
+        Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
+        $llamaArgs = @(
+            "--models-dir",     $modelsDir,
+            "--models-preset",  $modelsPreset,
+            "--models-max",     "1",
+            "--models-autoload",
+            "--jinja",
+            "--port",           $llamaPort,
+            "--parallel",       "1"
+        )
+        Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
+        Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
+        $maxWait = 120
+        $waited = 0
+        $llamaReady = $false
+        while ($waited -lt $maxWait) {
+            Start-Sleep -Seconds 3
+            $waited += 3
+            try {
+                $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
+                $llamaReady = $true
+                break
+            } catch {}
+            Write-Host "  Cargando modelo... ($waited/$maxWait segundos)" -ForegroundColor Gray
+        }
+        if ($llamaReady) {
+            Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
         }
         else {
-            Write-Host "[!] Ollama puede no estar listo aun" -ForegroundColor Yellow
+            Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
         }
     }
 }
@@ -137,9 +139,17 @@ try {
     npx openclaw gateway --verbose
 }
 finally {
-    # Cleanup: stop Whisper server when gateway exits
+    Write-Host ""
+    # Cleanup: stop llama-server to free VRAM
+    $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
+    if ($llamaProcs) {
+        Write-Host "[cleanup] Deteniendo llama-server ($($llamaProcs.Count) proceso(s))..." -ForegroundColor Yellow
+        $llamaProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        Write-Host "[OK] llama-server detenido. VRAM liberada." -ForegroundColor Green
+    }
+    # Cleanup: stop Whisper server
     if ($whisperProcess -and -not $whisperProcess.HasExited) {
-        Write-Host ""
         Write-Host "[cleanup] Deteniendo servidor Whisper (PID: $($whisperProcess.Id))..." -ForegroundColor Yellow
         Stop-Process -Id $whisperProcess.Id -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Servidor Whisper detenido. RAM liberada." -ForegroundColor Green
