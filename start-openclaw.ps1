@@ -65,7 +65,9 @@ else {
             "--models-autoload",
             "--jinja",
             "--port",           $llamaPort,
-            "--parallel",       "4"
+            "--parallel",       "4",
+            "--repeat-penalty", "1.1",
+            "--repeat-last-n",  "256"
         )
         Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
         Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
