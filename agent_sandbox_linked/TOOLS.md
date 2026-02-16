@@ -46,6 +46,50 @@ Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
 
 ## ⚠️ CREAR/LEER PÁGINAS WEB / ARCHIVOS
 
+### ⚠️ EDITAR HTML EXISTENTE (REGLA CRÍTICA - ANTI-TRUNCAMIENTO)
+
+**NUNCA reescribas un HTML completo para hacer cambios parciales.** Esto causa truncamiento, pérdida de contenido y errores.
+
+**Estrategia OBLIGATORIA para editar HTML existente:**
+
+1. **Cambios de TEXTO** (títulos, párrafos, correcciones):
+   ```bash
+   # Usa sed para reemplazos quirúrgicos - NUNCA reescribas el archivo completo
+   sed -i 's/Texto viejo/Texto nuevo/g' /workspace/html/mi-pagina/index.html
+   ```
+
+2. **Cambios ESTRUCTURALES** (añadir/eliminar secciones, bloques HTML):
+   ```python
+   # Script Python que lee, modifica UNA cosa específica, y escribe
+   with open('/workspace/html/mi-pagina/index.html', 'r') as f:
+       html = f.read()
+   # Verificar ANTES que el archivo tiene el contenido esperado
+   assert len(html) > 1000, f"HTML sospechosamente pequeño: {len(html)} bytes"
+   # Hacer EL cambio específico
+   html = html.replace('BLOQUE_VIEJO', 'BLOQUE_NUEVO')
+   # Verificar DESPUÉS que no se perdió contenido
+   assert '</html>' in html, "HTML truncado - falta cierre </html>"
+   with open('/workspace/html/mi-pagina/index.html', 'w') as f:
+       f.write(html)
+   print(f"✅ OK: {len(html)} bytes, </html> presente")
+   ```
+
+3. **VERIFICACIÓN OBLIGATORIA** después de CADA edición:
+   ```bash
+   # Siempre ejecuta esto después de editar HTML
+   wc -c /workspace/html/mi-pagina/index.html  # Verificar tamaño
+   tail -5 /workspace/html/mi-pagina/index.html  # Verificar cierre
+   grep -c '</div>' /workspace/html/mi-pagina/index.html  # Contar divs
+   ```
+
+**PROHIBIDO:**
+- ❌ Reescribir todo el HTML con `write` para cambiar un título o imagen
+- ❌ Escribir scripts "fix" encadenados (corregir_X.py → arreglar_X.py → limpiar_X.py)
+- ❌ Editar sin verificar el resultado
+- ❌ Asumir que el write funcionó — SIEMPRE verifica con `exec`
+
+**Solo usa `write` con HTML completo al CREAR un archivo NUEVO.** Para EDITAR existentes, usa `sed` o scripts Python quirúrgicos.
+
 ### Herramientas `write` y `read` (tool calls directas)
 - **NUNCA pongas `/workspace/` delante** — usa rutas relativas SIN barra inicial.
   - ✅ Correcto: `series-peliculas-web.html`
