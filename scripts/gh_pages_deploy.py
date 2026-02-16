@@ -224,7 +224,8 @@ def main():
 
         # Step 5: Update the branch reference
         github_api_raw("PATCH", f"git/refs/heads/{BRANCH}", {
-            "sha": new_commit["sha"]
+            "sha": new_commit["sha"],
+            "force": True
         })
 
         print(f"   ✅ Commit: {new_commit['sha'][:8]} ({len(files)} archivos)")
