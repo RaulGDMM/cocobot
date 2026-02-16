@@ -60,7 +60,23 @@ Usa el script `/workspace/scripts/gh_pages_deploy.py` para subir HTMLs:
 python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina"
 ````
 
-**Reglas:**
+Para webs con imágenes u otros assets, usa `--dir` para subir un directorio completo:
+
+```bash
+# 1. Crea la carpeta con el HTML + assets juntos
+mkdir -p /workspace/html/mi-pagina
+cp /workspace/imagenes/generadas/foto1.png /workspace/html/mi-pagina/
+# 2. Despliega el directorio completo (1 solo commit)
+python3 /workspace/scripts/gh_pages_deploy.py /workspace/html/mi-pagina --dir --name "mi-pagina"
+```
+
+**⚠️ REGLA CRÍTICA DE RUTAS EN HTML:**
+- Al desplegar con `--dir`, TODAS las rutas de assets (img src, css, js) deben ser **relativas a la carpeta desplegada**.
+- ✅ Correcto: `<img src="./foto1.png">` (el archivo está en la misma carpeta)
+- ❌ Incorrecto: `<img src="./imagenes/generadas/foto1.png">` (esa ruta NO existe en GitHub Pages)
+- Copia los assets a la carpeta de deploy ANTES de crear el HTML, y usa `./nombre-archivo.ext` en el HTML.
+
+**Reglas generales:**
 - Siempre publica si el usuario pide una web.
 - Devuelve solo la URL que imprime el script (no inventes URLs).
 - HTML autocontenido o con assets subidos.
