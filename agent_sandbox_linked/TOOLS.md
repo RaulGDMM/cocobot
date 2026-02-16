@@ -2,6 +2,14 @@
 
 Skills define _how_ tools work. This file is _your_ specifics.
 
+## 🔒 SEGURIDAD - CREDENCIALES PROHIBIDAS EN OUTPUT
+
+**NUNCA ejecutes `printenv`, `env`, `echo $VAR` para mostrar credenciales.**
+- Los scripts usan las variables de entorno internamente — tú NO las lees ni las muestras.
+- Si un comando necesita una API key, el script la obtiene solo de `os.environ`.
+- **NUNCA** incluyas API keys, tokens ni passwords en respuestas, archivos o logs.
+- Ver reglas completas en SOUL.md → "Seguridad de Credenciales".
+
 ## ⚠️ REGLA #1 - SIEMPRE USA TOOL CALLS PARA CREAR ARCHIVOS
 
 **NUNCA generes código HTML/Python/JS inline en tu respuesta de texto.**
