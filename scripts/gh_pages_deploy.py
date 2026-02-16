@@ -32,6 +32,7 @@ BRANCH = "main"
 _owner, _repo_name = REPO.split("/", 1)
 PAGES_BASE = f"https://{_owner.lower()}.github.io/{_repo_name}"
 API_BASE = f"https://api.github.com/repos/{REPO}/contents"
+API_ROOT = f"https://api.github.com/repos/{REPO}"
 
 
 def slugify(text: str) -> str:
@@ -49,8 +50,32 @@ def slugify(text: str) -> str:
 
 
 def github_api(method: str, path: str, data: dict = None) -> dict:
-    """Llama a la API de GitHub."""
+    """Llama a la API de GitHub (Contents API)."""
     url = f"{API_BASE}/{path}"
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    body = None
+    if data:
+        body = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GitHub API {e.code}: {error_body}") from e
+
+
+def github_api_raw(method: str, url_path: str, data: dict = None) -> dict:
+    """Llama a la API de GitHub con URL relativa al repo (para Git Data API)."""
+    url = f"{API_ROOT}/{url_path}"
     headers = {
         "Authorization": f"Bearer {TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -133,7 +158,7 @@ def main():
         print("ERROR: Especifica un archivo HTML o usa --dir para subir un directorio", file=sys.stderr)
         sys.exit(1)
 
-    # === Modo directorio: sube toda la carpeta ===
+    # === Modo directorio: sube toda la carpeta en UN solo commit ===
     if args.dir:
         dir_path = Path(args.dir)
         if not dir_path.is_dir():
@@ -153,17 +178,56 @@ def main():
             print(f"ERROR: Directorio vacío: {dir_path}", file=sys.stderr)
             sys.exit(1)
 
-        print(f"📤 Subiendo directorio a GitHub Pages...")
+        print(f"📤 Subiendo directorio a GitHub Pages (single commit)...")
         print(f"   Repo: {REPO}")
         print(f"   Carpeta: {folder}")
         print(f"   Archivos: {len(files)}")
 
+        # Step 1: Get the latest commit SHA and tree SHA for the branch
+        ref = github_api_raw("GET", f"git/ref/heads/{BRANCH}")
+        latest_commit_sha = ref["object"]["sha"]
+        commit = github_api_raw("GET", f"git/commits/{latest_commit_sha}")
+        base_tree_sha = commit["tree"]["sha"]
+
+        # Step 2: Create blobs for each file
+        tree_items = []
         for local_path, rel_path in files:
+            content_bytes = local_path.read_bytes()
+            b64_content = base64.b64encode(content_bytes).decode("ascii")
+            blob = github_api_raw("POST", "git/blobs", {
+                "content": b64_content,
+                "encoding": "base64"
+            })
             repo_path = f"{folder}/{rel_path}"
-            commit_msg = f"Deploy: {folder_name}/{rel_path} ({timestamp})"
-            upload_file(str(local_path), repo_path, commit_msg)
+            tree_items.append({
+                "path": repo_path,
+                "mode": "100644",
+                "type": "blob",
+                "sha": blob["sha"]
+            })
             size_kb = local_path.stat().st_size / 1024
-            print(f"   ✅ {rel_path} ({size_kb:.1f} KB)")
+            print(f"   📦 {rel_path} ({size_kb:.1f} KB)")
+
+        # Step 3: Create a new tree with all files at once
+        new_tree = github_api_raw("POST", "git/trees", {
+            "base_tree": base_tree_sha,
+            "tree": tree_items
+        })
+
+        # Step 4: Create a single commit
+        commit_msg = f"Deploy: {folder_name} ({timestamp}) - {len(files)} files"
+        new_commit = github_api_raw("POST", "git/commits", {
+            "message": commit_msg,
+            "tree": new_tree["sha"],
+            "parents": [latest_commit_sha]
+        })
+
+        # Step 5: Update the branch reference
+        github_api_raw("PATCH", f"git/refs/heads/{BRANCH}", {
+            "sha": new_commit["sha"]
+        })
+
+        print(f"   ✅ Commit: {new_commit['sha'][:8]} ({len(files)} archivos)")
 
         public_url = f"{PAGES_BASE}/{folder}/"
         print(f"\n🌐 URL pública: {public_url}")
