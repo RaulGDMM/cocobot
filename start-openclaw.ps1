@@ -145,131 +145,6 @@ function Invoke-LlamaWarmup {
     }
 }
 
-function Start-SlotAutoSaveJob {
-    param([string]$CachePath, [int]$WatchIntervalSec = 5)
-    # Background watchdog:
-    # 1. SAVE-ON-IDLE: Saves a slot immediately when it finishes processing (is_processing true→false)
-    #    This ensures we always have fresh KV data before a model switch can happen.
-    # 2. WATCH: Detects model switches (child PID change) and auto-restores saved slots.
-    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $WatchIntervalSec -ScriptBlock {
-        param($CachePath, $WatchIntervalSec)
-
-        function Get-LlamaChildInfo {
-            $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
-            foreach ($proc in $procs) {
-                if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
-                    $port = [int]$Matches[1]
-                    $alias = $null
-                    if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
-                    return @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
-                }
-            }
-            return $null
-        }
-
-        function Get-SlotStates($childPort) {
-            # Returns array of @{ Id; IsProcessing; NDecoded } or $null on error
-            try {
-                $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
-                $result = @()
-                foreach ($slot in $slots) {
-                    $decoded = 0
-                    if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-                    $result += @{ Id = $slot.id; IsProcessing = [bool]$slot.is_processing; NDecoded = $decoded }
-                }
-                return $result
-            } catch { return $null }
-        }
-
-        function Save-SingleSlot($childPort, $alias, $slotId) {
-            try {
-                $fname = "slot_${alias}_${slotId}"
-                $body = @{ id_slot = $slotId; filename = $fname } | ConvertTo-Json
-                $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-                return $true
-            } catch { return $false }
-        }
-
-        function Restore-Slots($childPort, $CachePath, $alias) {
-            if (-not $alias) { return 0 }
-            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
-                         Where-Object { $_.Length -gt 0 }
-            if (-not $slotFiles -or $slotFiles.Count -eq 0) { return 0 }
-            for ($i = 0; $i -lt 15; $i++) {
-                try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
-            }
-            $restored = 0
-            foreach ($file in $slotFiles) {
-                $slotId = [int]($file.Name -replace "slot_${alias}_", '')
-                try {
-                    $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
-                    $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-                    $restored++
-                } catch {}
-            }
-            return $restored
-        }
-
-        $lastChildPID = $null
-        # Track per-slot processing state: slot_id -> $true if was processing last poll
-        $wasProcessing = @{}
-        # Track n_decoded at last save per slot to avoid redundant saves
-        $savedNDecoded = @{}
-
-        while ($true) {
-            Start-Sleep -Seconds $WatchIntervalSec
-            $child = Get-LlamaChildInfo
-
-            if (-not $child) {
-                if ($lastChildPID) { $lastChildPID = $null; $wasProcessing = @{}; $savedNDecoded = @{} }
-                continue
-            }
-
-            # --- Detect model switch (new child PID) ---
-            if ($child.PID -ne $lastChildPID) {
-                if ($lastChildPID -and $child.Alias -and $child.Alias -notmatch 'draft') {
-                    Start-Sleep -Seconds 3
-                    $null = Restore-Slots $child.Port $CachePath $child.Alias
-                }
-                $lastChildPID = $child.PID
-                $wasProcessing = @{}
-                $savedNDecoded = @{}
-                # Snapshot current n_decoded so we don't re-save restored data
-                $states = Get-SlotStates $child.Port
-                if ($states) {
-                    foreach ($s in $states) {
-                        if ($s.NDecoded -gt 0) { $savedNDecoded[$s.Id] = $s.NDecoded }
-                    }
-                }
-                continue
-            }
-
-            # --- Save-on-idle: detect processing→idle transition ---
-            if ($child.Alias -and $child.Alias -notmatch 'draft') {
-                $states = Get-SlotStates $child.Port
-                if ($states) {
-                    foreach ($s in $states) {
-                        $sid = $s.Id
-                        if ($s.IsProcessing) {
-                            # Mark as currently processing
-                            $wasProcessing[$sid] = $true
-                        }
-                        elseif ($wasProcessing.ContainsKey($sid) -and $wasProcessing[$sid]) {
-                            # Slot just finished processing → save if it has new data
-                            $wasProcessing[$sid] = $false
-                            if ($s.NDecoded -gt 0 -and $s.NDecoded -ne $savedNDecoded[$sid]) {
-                                $ok = Save-SingleSlot $child.Port $child.Alias $sid
-                                if ($ok) { $savedNDecoded[$sid] = $s.NDecoded }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return $job
-}
-
 # 1. Comprobar y arrancar Docker Desktop
 Write-Host "[1/4] Comprobando Docker Desktop..." -ForegroundColor Yellow
 $dockerProcess = Get-Process "Docker Desktop" -ErrorAction SilentlyContinue
@@ -321,11 +196,6 @@ else {
 
     if ($llamaRunning) {
         Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
-        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-        if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
-        # Start slot watchdog: save-on-idle + auto-restore on model switch
-        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -WatchIntervalSec 5
-        Write-Host "[OK] Slot watchdog activado (save-on-idle + auto-restore en model switch)" -ForegroundColor Green
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
@@ -364,9 +234,6 @@ else {
             Invoke-LlamaWarmup -Port $llamaPort
             # Restore saved KV cache slots from previous session
             Restore-LlamaSlots -CachePath $slotCachePath
-            # Start slot watchdog: save-on-idle + auto-restore on model switch
-            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -WatchIntervalSec 5
-            Write-Host "[OK] Slot watchdog activado (save-on-idle + auto-restore en model switch)" -ForegroundColor Green
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
@@ -423,12 +290,6 @@ try {
 }
 finally {
     Write-Host ""
-    # Stop periodic auto-save job
-    if ($slotAutoSaveJob) {
-        Stop-Job -Job $slotAutoSaveJob -ErrorAction SilentlyContinue
-        Remove-Job -Job $slotAutoSaveJob -Force -ErrorAction SilentlyContinue
-        Write-Host "[cleanup] Auto-guardado de slots detenido" -ForegroundColor Gray
-    }
     # Save KV cache slots before stopping
     $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
     Save-LlamaSlots -CachePath $slotCachePath
