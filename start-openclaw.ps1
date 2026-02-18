@@ -123,36 +123,106 @@ function Invoke-LlamaWarmup {
 }
 
 function Start-SlotAutoSaveJob {
-    param([string]$CachePath, [int]$IntervalMinutes = 5)
-    # Background job that periodically saves active slots to disk.
-    # This ensures we have a recent snapshot if the child process dies unexpectedly
-    # (e.g., model switch kills the child, or crash).
-    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $IntervalMinutes -ScriptBlock {
-        param($CachePath, $IntervalMinutes)
-        function Get-LlamaChildPort {
+    param([string]$CachePath, [int]$SaveIntervalSec = 120, [int]$WatchIntervalSec = 5)
+    # Background watchdog job with two responsibilities:
+    # 1. SAVE: Periodically saves active slot KV caches to disk (every SaveIntervalSec)
+    # 2. WATCH: Detects model switches (child port change) and auto-restores saved slots
+    #
+    # When the router switches models (e.g., image → VL → back to coder), the old child
+    # dies and a new one spawns. This job detects the new child and restores slots so
+    # the user doesn't have to wait for full context reprocessing.
+    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $SaveIntervalSec, $WatchIntervalSec -ScriptBlock {
+        param($CachePath, $SaveIntervalSec, $WatchIntervalSec)
+
+        function Get-LlamaChildInfo {
+            # Returns @{ Port = ...; ModelAlias = ... } or $null
             $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
             foreach ($proc in $procs) {
                 if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
-                    return [int]$Matches[1]
+                    $port = [int]$Matches[1]
+                    $alias = $null
+                    if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
+                    return @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
                 }
             }
             return $null
         }
-        while ($true) {
-            Start-Sleep -Seconds ($IntervalMinutes * 60)
-            $childPort = Get-LlamaChildPort
-            if (-not $childPort) { continue }
+
+        function Save-Slots($childPort) {
             try {
                 $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+                $saved = 0
                 foreach ($slot in $slots) {
                     if ($null -ne $slot.id_task) {
                         try {
                             $body = @{ id_slot = $slot.id; filename = "slot_$($slot.id)" } | ConvertTo-Json
                             $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                            $saved++
                         } catch {}
                     }
                 }
-            } catch {}
+                return $saved
+            } catch { return 0 }
+        }
+
+        function Restore-Slots($childPort, $CachePath) {
+            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_*" -ErrorAction SilentlyContinue
+            if (-not $slotFiles -or $slotFiles.Count -eq 0) { return 0 }
+            # Wait for child to be healthy
+            for ($i = 0; $i -lt 15; $i++) {
+                try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
+            }
+            $restored = 0
+            foreach ($file in $slotFiles) {
+                $slotId = [int]($file.Name -replace 'slot_', '')
+                try {
+                    $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
+                    $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                    $restored++
+                } catch {}
+            }
+            return $restored
+        }
+
+        $lastChildPID = $null
+        $lastSaveTime = [DateTime]::UtcNow
+        $mainModelAlias = $null  # Remember the main model alias for restore decisions
+
+        while ($true) {
+            Start-Sleep -Seconds $WatchIntervalSec
+            $child = Get-LlamaChildInfo
+
+            if (-not $child) {
+                # No child running (model unloading or transitioning)
+                if ($lastChildPID) {
+                    $lastChildPID = $null
+                }
+                continue
+            }
+
+            # Detect new child process (model switch or restart)
+            if ($child.PID -ne $lastChildPID) {
+                if ($lastChildPID -and $child.Alias -and $child.Alias -notmatch 'draft') {
+                    # New non-draft model child appeared — try to restore slots
+                    Start-Sleep -Seconds 3  # Give it a moment to fully initialize
+                    $restoredCount = Restore-Slots $child.Port $CachePath
+                }
+                $lastChildPID = $child.PID
+                if ($child.Alias -and $child.Alias -notmatch 'draft') {
+                    $mainModelAlias = $child.Alias
+                }
+                $lastSaveTime = [DateTime]::UtcNow
+                continue
+            }
+
+            # Periodic save for the current child (only for non-draft main models)
+            if ($child.Alias -and $child.Alias -notmatch 'draft') {
+                $elapsed = ([DateTime]::UtcNow - $lastSaveTime).TotalSeconds
+                if ($elapsed -ge $SaveIntervalSec) {
+                    Save-Slots $child.Port | Out-Null
+                    $lastSaveTime = [DateTime]::UtcNow
+                }
+            }
         }
     }
     return $job
@@ -211,9 +281,9 @@ else {
         Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
         $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
         if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
-        # Start periodic slot auto-save even if server was already running
-        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -IntervalMinutes 5
-        Write-Host "[OK] Auto-guardado de slots cada 5 min activado (Job: $($slotAutoSaveJob.Id))" -ForegroundColor Green
+        # Start slot watchdog: auto-save every 2 min + auto-restore on model switch
+        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -SaveIntervalSec 120 -WatchIntervalSec 5
+        Write-Host "[OK] Slot watchdog activado (save cada 2 min + auto-restore en model switch)" -ForegroundColor Green
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
@@ -252,9 +322,9 @@ else {
             Invoke-LlamaWarmup -Port $llamaPort
             # Restore saved KV cache slots from previous session
             Restore-LlamaSlots -CachePath $slotCachePath
-            # Start periodic slot auto-save (every 5 min)
-            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -IntervalMinutes 5
-            Write-Host "[OK] Auto-guardado de slots cada 5 min activado (Job: $($slotAutoSaveJob.Id))" -ForegroundColor Green
+            # Start slot watchdog: auto-save every 2 min + auto-restore on model switch
+            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -SaveIntervalSec 120 -WatchIntervalSec 5
+            Write-Host "[OK] Slot watchdog activado (save cada 2 min + auto-restore en model switch)" -ForegroundColor Green
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
