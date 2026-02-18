@@ -6,37 +6,52 @@ Write-Host ""
 
 # --- Helper functions for KV cache slot persistence ---
 
-function Get-LlamaChildPort {
-    # The router spawns a child llama-server with --host 127.0.0.1 and a random port
+function Get-LlamaChildInfo {
+    # Returns @{ Port = ...; Alias = ...; PID = ... } or $null
     $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
     foreach ($proc in $procs) {
         if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
-            return [int]$Matches[1]
+            $port = [int]$Matches[1]
+            $alias = $null
+            if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
+            return @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
         }
     }
     return $null
 }
 
+function Get-LlamaChildPort {
+    $info = Get-LlamaChildInfo
+    if ($info) { return $info.Port }
+    return $null
+}
+
 function Save-LlamaSlots {
     param([string]$CachePath)
-    $childPort = Get-LlamaChildPort
-    if (-not $childPort) {
+    $child = Get-LlamaChildInfo
+    if (-not $child -or -not $child.Port) {
         Write-Host "[cleanup] No se encontro el servidor hijo, no se pueden guardar slots" -ForegroundColor Yellow
         return
     }
-    Write-Host "[cleanup] Guardando KV cache de slots a disco..." -ForegroundColor Yellow
+    $alias = $child.Alias
+    if (-not $alias -or $alias -match 'draft') {
+        Write-Host "[cleanup] Modelo draft o sin alias, omitiendo save" -ForegroundColor Yellow
+        return
+    }
+    Write-Host "[cleanup] Guardando KV cache de slots a disco ($alias)..." -ForegroundColor Yellow
     try {
-        $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+        $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
         $saved = 0
         foreach ($slot in $slots) {
             # Save slots that have been used (have task params)
             if ($null -ne $slot.id_task) {
                 try {
-                    $body = @{ id_slot = $slot.id; filename = "slot_$($slot.id)" } | ConvertTo-Json
-                    $resp = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                    $fname = "slot_${alias}_$($slot.id)"
+                    $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
+                    $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
                     $sizeMB = [math]::Round($resp.n_read / 1MB, 1)
                     $saved++
-                    Write-Host "  Slot $($slot.id) guardado ($sizeMB MB)" -ForegroundColor Gray
+                    Write-Host "  Slot $($slot.id) guardado ($sizeMB MB, $fname)" -ForegroundColor Gray
                 } catch {
                     Write-Host "  Slot $($slot.id) fallo: $($_.Exception.Message)" -ForegroundColor Yellow
                 }
@@ -50,35 +65,41 @@ function Save-LlamaSlots {
 
 function Restore-LlamaSlots {
     param([string]$CachePath)
-    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_*" -ErrorAction SilentlyContinue
-    if (-not $slotFiles -or $slotFiles.Count -eq 0) {
-        Write-Host "  No hay slots guardados para restaurar" -ForegroundColor Gray
-        return
-    }
-    # Wait for child server to be ready (model must be loaded in VRAM first via warmup)
-    Write-Host "  Esperando al servidor hijo para restaurar $($slotFiles.Count) slot(s)..." -ForegroundColor Gray
-    $childPort = $null
+    # Detect current model alias to only restore matching slot files
+    $child = $null
     for ($i = 0; $i -lt 20; $i++) {
-        $childPort = Get-LlamaChildPort
-        if ($childPort) { break }
+        $child = Get-LlamaChildInfo
+        if ($child) { break }
         if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Esperando proceso hijo... ($($i * 3)s)" -ForegroundColor Gray }
         Start-Sleep -Seconds 3
     }
-    if (-not $childPort) {
+    if (-not $child -or -not $child.Port) {
         Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
         return
     }
-    Write-Host "  Servidor hijo detectado (puerto $childPort)" -ForegroundColor Gray
+    $alias = $child.Alias
+    if (-not $alias -or $alias -match 'draft') {
+        Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
+        return
+    }
+    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue
+    if (-not $slotFiles -or $slotFiles.Count -eq 0) {
+        Write-Host "  No hay slots guardados para $alias" -ForegroundColor Gray
+        return
+    }
+    Write-Host "  Restaurando $($slotFiles.Count) slot(s) para $alias..." -ForegroundColor Gray
+    Write-Host "  Servidor hijo detectado (puerto $($child.Port))" -ForegroundColor Gray
     # Wait for child to be responding
     for ($i = 0; $i -lt 10; $i++) {
-        try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
+        try { $null = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
     }
     $restored = 0
     foreach ($file in $slotFiles) {
-        $slotId = [int]($file.Name -replace 'slot_', '')
+        # Filename format: slot_{alias}_{id} — extract ID after last underscore
+        $slotId = [int]($file.Name -replace "slot_${alias}_", '')
         try {
             $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
-            $resp = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+            $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
             $ms = [math]::Round($resp.timings.restore_ms, 0)
             $restored++
             Write-Host "  Slot $slotId restaurado ($($resp.n_restored) tokens en ${ms}ms)" -ForegroundColor Gray
@@ -86,7 +107,7 @@ function Restore-LlamaSlots {
             Write-Host "  Slot $slotId fallo: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
-    Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco" -ForegroundColor Green
+    Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco ($alias)" -ForegroundColor Green
 }
 
 function Invoke-LlamaWarmup {
@@ -148,14 +169,16 @@ function Start-SlotAutoSaveJob {
             return $null
         }
 
-        function Save-Slots($childPort) {
+        function Save-Slots($childPort, $alias) {
+            if (-not $alias) { return 0 }
             try {
                 $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
                 $saved = 0
                 foreach ($slot in $slots) {
                     if ($null -ne $slot.id_task) {
                         try {
-                            $body = @{ id_slot = $slot.id; filename = "slot_$($slot.id)" } | ConvertTo-Json
+                            $fname = "slot_${alias}_$($slot.id)"
+                            $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
                             $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
                             $saved++
                         } catch {}
@@ -165,8 +188,9 @@ function Start-SlotAutoSaveJob {
             } catch { return 0 }
         }
 
-        function Restore-Slots($childPort, $CachePath) {
-            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_*" -ErrorAction SilentlyContinue
+        function Restore-Slots($childPort, $CachePath, $alias) {
+            if (-not $alias) { return 0 }
+            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue
             if (-not $slotFiles -or $slotFiles.Count -eq 0) { return 0 }
             # Wait for child to be healthy
             for ($i = 0; $i -lt 15; $i++) {
@@ -174,7 +198,7 @@ function Start-SlotAutoSaveJob {
             }
             $restored = 0
             foreach ($file in $slotFiles) {
-                $slotId = [int]($file.Name -replace 'slot_', '')
+                $slotId = [int]($file.Name -replace "slot_${alias}_", '')
                 try {
                     $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
                     $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
@@ -203,9 +227,9 @@ function Start-SlotAutoSaveJob {
             # Detect new child process (model switch or restart)
             if ($child.PID -ne $lastChildPID) {
                 if ($lastChildPID -and $child.Alias -and $child.Alias -notmatch 'draft') {
-                    # New non-draft model child appeared — try to restore slots
+                    # New non-draft model child appeared — try to restore matching slots
                     Start-Sleep -Seconds 3  # Give it a moment to fully initialize
-                    $restoredCount = Restore-Slots $child.Port $CachePath
+                    $restoredCount = Restore-Slots $child.Port $CachePath $child.Alias
                 }
                 $lastChildPID = $child.PID
                 if ($child.Alias -and $child.Alias -notmatch 'draft') {
@@ -219,7 +243,7 @@ function Start-SlotAutoSaveJob {
             if ($child.Alias -and $child.Alias -notmatch 'draft') {
                 $elapsed = ([DateTime]::UtcNow - $lastSaveTime).TotalSeconds
                 if ($elapsed -ge $SaveIntervalSec) {
-                    Save-Slots $child.Port | Out-Null
+                    Save-Slots $child.Port $child.Alias | Out-Null
                     $lastSaveTime = [DateTime]::UtcNow
                 }
             }
