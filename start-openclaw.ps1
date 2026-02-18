@@ -43,8 +43,10 @@ function Save-LlamaSlots {
         $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
         $saved = 0
         foreach ($slot in $slots) {
-            # Save slots that have been used (have task params)
-            if ($null -ne $slot.id_task) {
+            # Save slots that have decoded tokens (active KV data)
+            $decoded = 0
+            if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
+            if ($decoded -gt 0) {
                 try {
                     $fname = "slot_${alias}_$($slot.id)"
                     $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
@@ -156,7 +158,6 @@ function Start-SlotAutoSaveJob {
         param($CachePath, $SaveIntervalSec, $WatchIntervalSec)
 
         function Get-LlamaChildInfo {
-            # Returns @{ Port = ...; ModelAlias = ... } or $null
             $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
             foreach ($proc in $procs) {
                 if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
@@ -169,13 +170,33 @@ function Start-SlotAutoSaveJob {
             return $null
         }
 
-        function Save-Slots($childPort, $alias) {
+        function Get-SlotFingerprint($childPort) {
+            # Returns a hashtable of slot_id -> n_decoded for slots that have data
+            $fp = @{}
+            try {
+                $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+                foreach ($slot in $slots) {
+                    $decoded = 0
+                    if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
+                    if ($decoded -gt 0) { $fp[$slot.id] = $decoded }
+                }
+            } catch {}
+            return $fp
+        }
+
+        function Save-Slots($childPort, $alias, [hashtable]$onlySlotIds) {
+            # If $onlySlotIds is provided, only save those specific slot IDs
             if (-not $alias) { return 0 }
             try {
                 $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
                 $saved = 0
                 foreach ($slot in $slots) {
-                    if ($null -ne $slot.id_task) {
+                    $decoded = 0
+                    if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
+                    # Save slots that have decoded tokens (active KV data)
+                    if ($decoded -gt 0) {
+                        # If filter provided, only save changed slots
+                        if ($onlySlotIds -and -not $onlySlotIds.ContainsKey($slot.id)) { continue }
                         try {
                             $fname = "slot_${alias}_$($slot.id)"
                             $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
@@ -192,7 +213,6 @@ function Start-SlotAutoSaveJob {
             if (-not $alias) { return 0 }
             $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue
             if (-not $slotFiles -or $slotFiles.Count -eq 0) { return 0 }
-            # Wait for child to be healthy
             for ($i = 0; $i -lt 15; $i++) {
                 try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
             }
@@ -210,40 +230,50 @@ function Start-SlotAutoSaveJob {
 
         $lastChildPID = $null
         $lastSaveTime = [DateTime]::UtcNow
-        $mainModelAlias = $null  # Remember the main model alias for restore decisions
+        $lastFingerprint = @{}  # slot_id -> n_decoded at last save
 
         while ($true) {
             Start-Sleep -Seconds $WatchIntervalSec
             $child = Get-LlamaChildInfo
 
             if (-not $child) {
-                # No child running (model unloading or transitioning)
-                if ($lastChildPID) {
-                    $lastChildPID = $null
-                }
+                if ($lastChildPID) { $lastChildPID = $null; $lastFingerprint = @{} }
                 continue
             }
 
-            # Detect new child process (model switch or restart)
+            # --- Detect model switch (new child PID) ---
             if ($child.PID -ne $lastChildPID) {
                 if ($lastChildPID -and $child.Alias -and $child.Alias -notmatch 'draft') {
-                    # New non-draft model child appeared — try to restore matching slots
-                    Start-Sleep -Seconds 3  # Give it a moment to fully initialize
+                    Start-Sleep -Seconds 3
                     $restoredCount = Restore-Slots $child.Port $CachePath $child.Alias
                 }
                 $lastChildPID = $child.PID
+                # Snapshot current state so we don't re-save what was just restored
                 if ($child.Alias -and $child.Alias -notmatch 'draft') {
-                    $mainModelAlias = $child.Alias
+                    $lastFingerprint = Get-SlotFingerprint $child.Port
+                } else {
+                    $lastFingerprint = @{}
                 }
                 $lastSaveTime = [DateTime]::UtcNow
                 continue
             }
 
-            # Periodic save for the current child (only for non-draft main models)
+            # --- Periodic save (only if slots changed) ---
             if ($child.Alias -and $child.Alias -notmatch 'draft') {
                 $elapsed = ([DateTime]::UtcNow - $lastSaveTime).TotalSeconds
                 if ($elapsed -ge $SaveIntervalSec) {
-                    Save-Slots $child.Port $child.Alias | Out-Null
+                    $currentFp = Get-SlotFingerprint $child.Port
+                    # Find slots whose n_decoded changed since last save
+                    $changedSlots = @{}
+                    foreach ($sid in $currentFp.Keys) {
+                        if (-not $lastFingerprint.ContainsKey($sid) -or $lastFingerprint[$sid] -ne $currentFp[$sid]) {
+                            $changedSlots[$sid] = $true
+                        }
+                    }
+                    if ($changedSlots.Count -gt 0) {
+                        Save-Slots $child.Port $child.Alias $changedSlots | Out-Null
+                        $lastFingerprint = $currentFp
+                    }
                     $lastSaveTime = [DateTime]::UtcNow
                 }
             }
