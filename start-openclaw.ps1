@@ -55,20 +55,20 @@ function Restore-LlamaSlots {
         Write-Host "  No hay slots guardados para restaurar" -ForegroundColor Gray
         return
     }
-    # Wait for child server to be ready (router may be up before child loads model into VRAM)
+    # Wait for child server to be ready (model must be loaded in VRAM first via warmup)
     Write-Host "  Esperando al servidor hijo para restaurar $($slotFiles.Count) slot(s)..." -ForegroundColor Gray
     $childPort = $null
     for ($i = 0; $i -lt 20; $i++) {
         $childPort = Get-LlamaChildPort
         if ($childPort) { break }
-        if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Cargando modelo en VRAM... ($($i * 3)s)" -ForegroundColor Gray }
+        if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Esperando proceso hijo... ($($i * 3)s)" -ForegroundColor Gray }
         Start-Sleep -Seconds 3
     }
     if (-not $childPort) {
         Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
         return
     }
-    Write-Host "  Servidor hijo detectado (puerto $childPort), esperando a que responda..." -ForegroundColor Gray
+    Write-Host "  Servidor hijo detectado (puerto $childPort)" -ForegroundColor Gray
     # Wait for child to be responding
     for ($i = 0; $i -lt 10; $i++) {
         try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
@@ -87,6 +87,36 @@ function Restore-LlamaSlots {
         }
     }
     Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco" -ForegroundColor Green
+}
+
+function Invoke-LlamaWarmup {
+    param([int]$Port = 8086)
+    # Send a minimal completion request to force the router to load the model into VRAM.
+    # Without this, the model only loads on first real user message (lazy loading).
+    Write-Host "  Forzando carga del modelo en VRAM (warm-up)..." -ForegroundColor Gray
+    try {
+        $models = Invoke-RestMethod -Uri "http://localhost:${Port}/v1/models" -Method Get -TimeoutSec 10
+        $modelId = $models.data[0].id
+    } catch {
+        $modelId = "qwen3-coder-next"
+    }
+    Write-Host "  Modelo: $modelId" -ForegroundColor Gray
+    $warmupBody = @{
+        model = $modelId
+        messages = @(@{ role = "user"; content = "hi" })
+        max_tokens = 1
+        temperature = 0
+        stream = $false
+    } | ConvertTo-Json -Depth 3
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $null = Invoke-RestMethod -Uri "http://localhost:${Port}/v1/chat/completions" -Method POST -Body $warmupBody -ContentType "application/json" -TimeoutSec 300
+        $sw.Stop()
+        Write-Host "  Modelo cargado en VRAM ($([math]::Round($sw.Elapsed.TotalSeconds, 1))s)" -ForegroundColor Gray
+    } catch {
+        $sw.Stop()
+        Write-Host "  Warm-up fallo: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
 }
 
 function Start-SlotAutoSaveJob {
@@ -215,6 +245,8 @@ else {
         }
         if ($llamaReady) {
             Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
+            # Force model load into VRAM (otherwise it lazy-loads on first message)
+            Invoke-LlamaWarmup -Port $llamaPort
             # Restore saved KV cache slots from previous session
             Restore-LlamaSlots -CachePath $slotCachePath
             # Start periodic slot auto-save (every 5 min)
