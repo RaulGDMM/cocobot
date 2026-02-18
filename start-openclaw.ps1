@@ -96,7 +96,9 @@ function Invoke-LlamaWarmup {
     Write-Host "  Forzando carga del modelo en VRAM (warm-up)..." -ForegroundColor Gray
     try {
         $models = Invoke-RestMethod -Uri "http://localhost:${Port}/v1/models" -Method Get -TimeoutSec 10
-        $modelId = $models.data[0].id
+        # Skip "default" alias — pick the first real model
+        $modelId = ($models.data | Where-Object { $_.id -ne "default" } | Select-Object -First 1).id
+        if (-not $modelId) { $modelId = $models.data[0].id }
     } catch {
         $modelId = "qwen3-coder-next"
     }
