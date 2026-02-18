@@ -146,16 +146,13 @@ function Invoke-LlamaWarmup {
 }
 
 function Start-SlotAutoSaveJob {
-    param([string]$CachePath, [int]$SaveIntervalSec = 120, [int]$WatchIntervalSec = 5)
-    # Background watchdog job with two responsibilities:
-    # 1. SAVE: Periodically saves active slot KV caches to disk (every SaveIntervalSec)
-    # 2. WATCH: Detects model switches (child port change) and auto-restores saved slots
-    #
-    # When the router switches models (e.g., image → VL → back to coder), the old child
-    # dies and a new one spawns. This job detects the new child and restores slots so
-    # the user doesn't have to wait for full context reprocessing.
-    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $SaveIntervalSec, $WatchIntervalSec -ScriptBlock {
-        param($CachePath, $SaveIntervalSec, $WatchIntervalSec)
+    param([string]$CachePath, [int]$WatchIntervalSec = 5)
+    # Background watchdog:
+    # 1. SAVE-ON-IDLE: Saves a slot immediately when it finishes processing (is_processing true→false)
+    #    This ensures we always have fresh KV data before a model switch can happen.
+    # 2. WATCH: Detects model switches (child PID change) and auto-restores saved slots.
+    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $WatchIntervalSec -ScriptBlock {
+        param($CachePath, $WatchIntervalSec)
 
         function Get-LlamaChildInfo {
             $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
@@ -170,48 +167,33 @@ function Start-SlotAutoSaveJob {
             return $null
         }
 
-        function Get-SlotFingerprint($childPort) {
-            # Returns a hashtable of slot_id -> n_decoded for slots that have data
-            $fp = @{}
+        function Get-SlotStates($childPort) {
+            # Returns array of @{ Id; IsProcessing; NDecoded } or $null on error
             try {
                 $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+                $result = @()
                 foreach ($slot in $slots) {
                     $decoded = 0
                     if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-                    if ($decoded -gt 0) { $fp[$slot.id] = $decoded }
+                    $result += @{ Id = $slot.id; IsProcessing = [bool]$slot.is_processing; NDecoded = $decoded }
                 }
-            } catch {}
-            return $fp
+                return $result
+            } catch { return $null }
         }
 
-        function Save-Slots($childPort, $alias, [hashtable]$onlySlotIds) {
-            # If $onlySlotIds is provided, only save those specific slot IDs
-            if (-not $alias) { return 0 }
+        function Save-SingleSlot($childPort, $alias, $slotId) {
             try {
-                $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
-                $saved = 0
-                foreach ($slot in $slots) {
-                    $decoded = 0
-                    if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-                    # Save slots that have decoded tokens (active KV data)
-                    if ($decoded -gt 0) {
-                        # If filter provided, only save changed slots
-                        if ($onlySlotIds -and -not $onlySlotIds.ContainsKey($slot.id)) { continue }
-                        try {
-                            $fname = "slot_${alias}_$($slot.id)"
-                            $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
-                            $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-                            $saved++
-                        } catch {}
-                    }
-                }
-                return $saved
-            } catch { return 0 }
+                $fname = "slot_${alias}_${slotId}"
+                $body = @{ id_slot = $slotId; filename = $fname } | ConvertTo-Json
+                $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                return $true
+            } catch { return $false }
         }
 
         function Restore-Slots($childPort, $CachePath, $alias) {
             if (-not $alias) { return 0 }
-            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue
+            $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
+                         Where-Object { $_.Length -gt 0 }
             if (-not $slotFiles -or $slotFiles.Count -eq 0) { return 0 }
             for ($i = 0; $i -lt 15; $i++) {
                 try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
@@ -229,15 +211,17 @@ function Start-SlotAutoSaveJob {
         }
 
         $lastChildPID = $null
-        $lastSaveTime = [DateTime]::UtcNow
-        $lastFingerprint = @{}  # slot_id -> n_decoded at last save
+        # Track per-slot processing state: slot_id -> $true if was processing last poll
+        $wasProcessing = @{}
+        # Track n_decoded at last save per slot to avoid redundant saves
+        $savedNDecoded = @{}
 
         while ($true) {
             Start-Sleep -Seconds $WatchIntervalSec
             $child = Get-LlamaChildInfo
 
             if (-not $child) {
-                if ($lastChildPID) { $lastChildPID = $null; $lastFingerprint = @{} }
+                if ($lastChildPID) { $lastChildPID = $null; $wasProcessing = @{}; $savedNDecoded = @{} }
                 continue
             }
 
@@ -245,36 +229,40 @@ function Start-SlotAutoSaveJob {
             if ($child.PID -ne $lastChildPID) {
                 if ($lastChildPID -and $child.Alias -and $child.Alias -notmatch 'draft') {
                     Start-Sleep -Seconds 3
-                    $restoredCount = Restore-Slots $child.Port $CachePath $child.Alias
+                    $null = Restore-Slots $child.Port $CachePath $child.Alias
                 }
                 $lastChildPID = $child.PID
-                # Snapshot current state so we don't re-save what was just restored
-                if ($child.Alias -and $child.Alias -notmatch 'draft') {
-                    $lastFingerprint = Get-SlotFingerprint $child.Port
-                } else {
-                    $lastFingerprint = @{}
+                $wasProcessing = @{}
+                $savedNDecoded = @{}
+                # Snapshot current n_decoded so we don't re-save restored data
+                $states = Get-SlotStates $child.Port
+                if ($states) {
+                    foreach ($s in $states) {
+                        if ($s.NDecoded -gt 0) { $savedNDecoded[$s.Id] = $s.NDecoded }
+                    }
                 }
-                $lastSaveTime = [DateTime]::UtcNow
                 continue
             }
 
-            # --- Periodic save (only if slots changed) ---
+            # --- Save-on-idle: detect processing→idle transition ---
             if ($child.Alias -and $child.Alias -notmatch 'draft') {
-                $elapsed = ([DateTime]::UtcNow - $lastSaveTime).TotalSeconds
-                if ($elapsed -ge $SaveIntervalSec) {
-                    $currentFp = Get-SlotFingerprint $child.Port
-                    # Find slots whose n_decoded changed since last save
-                    $changedSlots = @{}
-                    foreach ($sid in $currentFp.Keys) {
-                        if (-not $lastFingerprint.ContainsKey($sid) -or $lastFingerprint[$sid] -ne $currentFp[$sid]) {
-                            $changedSlots[$sid] = $true
+                $states = Get-SlotStates $child.Port
+                if ($states) {
+                    foreach ($s in $states) {
+                        $sid = $s.Id
+                        if ($s.IsProcessing) {
+                            # Mark as currently processing
+                            $wasProcessing[$sid] = $true
+                        }
+                        elseif ($wasProcessing.ContainsKey($sid) -and $wasProcessing[$sid]) {
+                            # Slot just finished processing → save if it has new data
+                            $wasProcessing[$sid] = $false
+                            if ($s.NDecoded -gt 0 -and $s.NDecoded -ne $savedNDecoded[$sid]) {
+                                $ok = Save-SingleSlot $child.Port $child.Alias $sid
+                                if ($ok) { $savedNDecoded[$sid] = $s.NDecoded }
+                            }
                         }
                     }
-                    if ($changedSlots.Count -gt 0) {
-                        Save-Slots $child.Port $child.Alias $changedSlots | Out-Null
-                        $lastFingerprint = $currentFp
-                    }
-                    $lastSaveTime = [DateTime]::UtcNow
                 }
             }
         }
@@ -335,9 +323,9 @@ else {
         Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
         $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
         if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
-        # Start slot watchdog: auto-save every 2 min + auto-restore on model switch
-        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -SaveIntervalSec 120 -WatchIntervalSec 5
-        Write-Host "[OK] Slot watchdog activado (save cada 2 min + auto-restore en model switch)" -ForegroundColor Green
+        # Start slot watchdog: save-on-idle + auto-restore on model switch
+        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -WatchIntervalSec 5
+        Write-Host "[OK] Slot watchdog activado (save-on-idle + auto-restore en model switch)" -ForegroundColor Green
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
@@ -376,9 +364,9 @@ else {
             Invoke-LlamaWarmup -Port $llamaPort
             # Restore saved KV cache slots from previous session
             Restore-LlamaSlots -CachePath $slotCachePath
-            # Start slot watchdog: auto-save every 2 min + auto-restore on model switch
-            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -SaveIntervalSec 120 -WatchIntervalSec 5
-            Write-Host "[OK] Slot watchdog activado (save cada 2 min + auto-restore en model switch)" -ForegroundColor Green
+            # Start slot watchdog: save-on-idle + auto-restore on model switch
+            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -WatchIntervalSec 5
+            Write-Host "[OK] Slot watchdog activado (save-on-idle + auto-restore en model switch)" -ForegroundColor Green
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
