@@ -87,6 +87,42 @@ function Restore-LlamaSlots {
     Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco" -ForegroundColor Green
 }
 
+function Start-SlotAutoSaveJob {
+    param([string]$CachePath, [int]$IntervalMinutes = 5)
+    # Background job that periodically saves active slots to disk.
+    # This ensures we have a recent snapshot if the child process dies unexpectedly
+    # (e.g., model switch kills the child, or crash).
+    $job = Start-Job -Name "SlotAutoSave" -ArgumentList $CachePath, $IntervalMinutes -ScriptBlock {
+        param($CachePath, $IntervalMinutes)
+        function Get-LlamaChildPort {
+            $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
+            foreach ($proc in $procs) {
+                if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
+                    return [int]$Matches[1]
+                }
+            }
+            return $null
+        }
+        while ($true) {
+            Start-Sleep -Seconds ($IntervalMinutes * 60)
+            $childPort = Get-LlamaChildPort
+            if (-not $childPort) { continue }
+            try {
+                $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+                foreach ($slot in $slots) {
+                    if ($null -ne $slot.id_task) {
+                        try {
+                            $body = @{ id_slot = $slot.id; filename = "slot_$($slot.id)" } | ConvertTo-Json
+                            $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                        } catch {}
+                    }
+                }
+            } catch {}
+        }
+    }
+    return $job
+}
+
 # 1. Comprobar y arrancar Docker Desktop
 Write-Host "[1/4] Comprobando Docker Desktop..." -ForegroundColor Yellow
 $dockerProcess = Get-Process "Docker Desktop" -ErrorAction SilentlyContinue
@@ -138,6 +174,11 @@ else {
 
     if ($llamaRunning) {
         Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
+        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+        if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
+        # Start periodic slot auto-save even if server was already running
+        $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -IntervalMinutes 5
+        Write-Host "[OK] Auto-guardado de slots cada 5 min activado (Job: $($slotAutoSaveJob.Id))" -ForegroundColor Green
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
@@ -174,6 +215,9 @@ else {
             Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
             # Restore saved KV cache slots from previous session
             Restore-LlamaSlots -CachePath $slotCachePath
+            # Start periodic slot auto-save (every 5 min)
+            $slotAutoSaveJob = Start-SlotAutoSaveJob -CachePath $slotCachePath -IntervalMinutes 5
+            Write-Host "[OK] Auto-guardado de slots cada 5 min activado (Job: $($slotAutoSaveJob.Id))" -ForegroundColor Green
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
@@ -230,6 +274,12 @@ try {
 }
 finally {
     Write-Host ""
+    # Stop periodic auto-save job
+    if ($slotAutoSaveJob) {
+        Stop-Job -Job $slotAutoSaveJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $slotAutoSaveJob -Force -ErrorAction SilentlyContinue
+        Write-Host "[cleanup] Auto-guardado de slots detenido" -ForegroundColor Gray
+    }
     # Save KV cache slots before stopping
     $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
     Save-LlamaSlots -CachePath $slotCachePath
