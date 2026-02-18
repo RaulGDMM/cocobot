@@ -4,6 +4,89 @@ Write-Host "  OpenClaw Startup Script" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
+# --- Helper functions for KV cache slot persistence ---
+
+function Get-LlamaChildPort {
+    # The router spawns a child llama-server with --host 127.0.0.1 and a random port
+    $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
+    foreach ($proc in $procs) {
+        if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
+            return [int]$Matches[1]
+        }
+    }
+    return $null
+}
+
+function Save-LlamaSlots {
+    param([string]$CachePath)
+    $childPort = Get-LlamaChildPort
+    if (-not $childPort) {
+        Write-Host "[cleanup] No se encontro el servidor hijo, no se pueden guardar slots" -ForegroundColor Yellow
+        return
+    }
+    Write-Host "[cleanup] Guardando KV cache de slots a disco..." -ForegroundColor Yellow
+    try {
+        $slots = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots" -Method Get -TimeoutSec 5
+        $saved = 0
+        foreach ($slot in $slots) {
+            # Save slots that have been used (have task params)
+            if ($null -ne $slot.id_task) {
+                try {
+                    $body = @{ id_slot = $slot.id; filename = "slot_$($slot.id)" } | ConvertTo-Json
+                    $resp = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+                    $sizeMB = [math]::Round($resp.n_read / 1MB, 1)
+                    $saved++
+                    Write-Host "  Slot $($slot.id) guardado ($sizeMB MB)" -ForegroundColor Gray
+                } catch {
+                    Write-Host "  Slot $($slot.id) fallo: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
+        Write-Host "[OK] $saved slot(s) guardados en $CachePath" -ForegroundColor Green
+    } catch {
+        Write-Host "[!] Error guardando slots: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Restore-LlamaSlots {
+    param([string]$CachePath)
+    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_*" -ErrorAction SilentlyContinue
+    if (-not $slotFiles -or $slotFiles.Count -eq 0) {
+        Write-Host "  No hay slots guardados para restaurar" -ForegroundColor Gray
+        return
+    }
+    # Wait for child server to be ready (router may be up before child)
+    Write-Host "  Buscando servidor hijo para restaurar $($slotFiles.Count) slot(s)..." -ForegroundColor Gray
+    $childPort = $null
+    for ($i = 0; $i -lt 20; $i++) {
+        $childPort = Get-LlamaChildPort
+        if ($childPort) { break }
+        Start-Sleep -Seconds 3
+    }
+    if (-not $childPort) {
+        Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
+        return
+    }
+    # Wait for child to be responding
+    for ($i = 0; $i -lt 10; $i++) {
+        try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
+    }
+    $restored = 0
+    foreach ($file in $slotFiles) {
+        $slotId = [int]($file.Name -replace 'slot_', '')
+        try {
+            $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
+            $resp = Invoke-RestMethod -Uri "http://localhost:${childPort}/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
+            $ms = [math]::Round($resp.timings.restore_ms, 0)
+            $restored++
+            Write-Host "  Slot $slotId restaurado ($($resp.n_restored) tokens en ${ms}ms)" -ForegroundColor Gray
+        } catch {
+            Write-Host "  Slot $slotId fallo: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco" -ForegroundColor Green
+}
+
 # 1. Comprobar y arrancar Docker Desktop
 Write-Host "[1/4] Comprobando Docker Desktop..." -ForegroundColor Yellow
 $dockerProcess = Get-Process "Docker Desktop" -ErrorAction SilentlyContinue
@@ -58,6 +141,8 @@ else {
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
+        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+        if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
         $llamaArgs = @(
             "--models-dir",     $modelsDir,
             "--models-preset",  $modelsPreset,
@@ -67,7 +152,8 @@ else {
             "--port",           $llamaPort,
             "--parallel",       "4",
             "--repeat-penalty", "1.1",
-            "--repeat-last-n",  "256"
+            "--repeat-last-n",  "256",
+            "--slot-save-path", $slotCachePath
         )
         Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
         Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
@@ -86,6 +172,8 @@ else {
         }
         if ($llamaReady) {
             Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
+            # Restore saved KV cache slots from previous session
+            Restore-LlamaSlots -CachePath $slotCachePath
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
@@ -142,6 +230,9 @@ try {
 }
 finally {
     Write-Host ""
+    # Save KV cache slots before stopping
+    $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+    Save-LlamaSlots -CachePath $slotCachePath
     # Cleanup: stop llama-server to free VRAM
     $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
     if ($llamaProcs) {
