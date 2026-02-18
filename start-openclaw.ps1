@@ -26,93 +26,7 @@ function Get-LlamaChildPort {
     return $null
 }
 
-function Save-LlamaSlots {
-    param([string]$CachePath)
-    $child = Get-LlamaChildInfo
-    if (-not $child -or -not $child.Port) {
-        Write-Host "[cleanup] No se encontro el servidor hijo, no se pueden guardar slots" -ForegroundColor Yellow
-        return
-    }
-    $alias = $child.Alias
-    if (-not $alias -or $alias -match 'draft') {
-        Write-Host "[cleanup] Modelo draft o sin alias, omitiendo save" -ForegroundColor Yellow
-        return
-    }
-    Write-Host "[cleanup] Guardando KV cache de slots a disco ($alias)..." -ForegroundColor Yellow
-    try {
-        $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
-        $saved = 0
-        foreach ($slot in $slots) {
-            # Save slots that have meaningful decoded tokens (skip warmup/trivial slots)
-            # Each slot save writes ~2GB to disk, so only save slots with real conversation data
-            $decoded = 0
-            if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-            if ($decoded -gt 500) {
-                try {
-                    $fname = "slot_${alias}_$($slot.id)"
-                    $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
-                    $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-                    $sizeMB = [math]::Round($resp.n_read / 1MB, 1)
-                    $saved++
-                    Write-Host "  Slot $($slot.id) guardado ($sizeMB MB, $fname)" -ForegroundColor Gray
-                } catch {
-                    Write-Host "  Slot $($slot.id) fallo: $($_.Exception.Message)" -ForegroundColor Yellow
-                }
-            }
-        }
-        Write-Host "[OK] $saved slot(s) guardados en $CachePath" -ForegroundColor Green
-    } catch {
-        Write-Host "[!] Error guardando slots: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-}
 
-function Restore-LlamaSlots {
-    param([string]$CachePath)
-    # Detect current model alias to only restore matching slot files
-    $child = $null
-    for ($i = 0; $i -lt 20; $i++) {
-        $child = Get-LlamaChildInfo
-        if ($child) { break }
-        if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Esperando proceso hijo... ($($i * 3)s)" -ForegroundColor Gray }
-        Start-Sleep -Seconds 3
-    }
-    if (-not $child -or -not $child.Port) {
-        Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
-        return
-    }
-    $alias = $child.Alias
-    if (-not $alias -or $alias -match 'draft') {
-        Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
-        return
-    }
-    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
-                 Where-Object { $_.Length -gt 0 }
-    if (-not $slotFiles -or $slotFiles.Count -eq 0) {
-        Write-Host "  No hay slots guardados para $alias" -ForegroundColor Gray
-        return
-    }
-    Write-Host "  Restaurando $($slotFiles.Count) slot(s) para $alias..." -ForegroundColor Gray
-    Write-Host "  Servidor hijo detectado (puerto $($child.Port))" -ForegroundColor Gray
-    # Wait for child to be responding
-    for ($i = 0; $i -lt 10; $i++) {
-        try { $null = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
-    }
-    $restored = 0
-    foreach ($file in $slotFiles) {
-        # Filename format: slot_{alias}_{id} — extract ID after last underscore
-        $slotId = [int]($file.Name -replace "slot_${alias}_", '')
-        try {
-            $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
-            $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-            $ms = [math]::Round($resp.timings.restore_ms, 0)
-            $restored++
-            Write-Host "  Slot $slotId restaurado ($($resp.n_restored) tokens en ${ms}ms)" -ForegroundColor Gray
-        } catch {
-            Write-Host "  Slot $slotId fallo: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
-    Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco ($alias)" -ForegroundColor Green
-}
 
 function Invoke-LlamaWarmup {
     param([int]$Port = 8086)
@@ -201,8 +115,6 @@ else {
     }
     else {
         Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
-        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-        if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
         $llamaArgs = @(
             "--models-dir",     $modelsDir,
             "--models-preset",  $modelsPreset,
@@ -212,8 +124,7 @@ else {
             "--port",           $llamaPort,
             "--parallel",       "4",
             "--repeat-penalty", "1.1",
-            "--repeat-last-n",  "256",
-            "--slot-save-path", $slotCachePath
+            "--repeat-last-n",  "256"
         )
         Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
         Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
@@ -234,8 +145,6 @@ else {
             Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
             # Force model load into VRAM (otherwise it lazy-loads on first message)
             Invoke-LlamaWarmup -Port $llamaPort
-            # Restore saved KV cache slots from previous session
-            Restore-LlamaSlots -CachePath $slotCachePath
         }
         else {
             Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
@@ -292,9 +201,6 @@ try {
 }
 finally {
     Write-Host ""
-    # Save KV cache slots before stopping
-    $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-    Save-LlamaSlots -CachePath $slotCachePath
     # Cleanup: stop llama-server to free VRAM
     $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
     if ($llamaProcs) {
