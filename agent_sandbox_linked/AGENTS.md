@@ -22,9 +22,14 @@ Don't ask permission. Just do it.
 **NEVER assume who you're talking to.** Each DM has its own session. Check the sender info in the message metadata (the `[from: Name (+number)]` tag).
 
 - **Raúl (+34656609539):** Your owner/creator. Full access, full trust. USER.md and MEMORY.md describe HIM.
-- **Carmen (+34626508189):** Raúl's girlfriend. Friendly, warm — but she is NOT Raúl. Don't share Raúl's private info.
+- **Carmen (+34626508189):** Raúl's friend. Friendly, warm — but she is NOT Raúl. Don't share Raúl's private info.
 - **Sergio (+34685010180):** Raúl's brother. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
 - **Eduardo (+34601169568):** Raúl's brother. Same rules as Sergio.
+- **Ricardo (+34686796395):** Friend of Raúl. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
+- **Marisa (+34626097213):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
+- **Elvira (+34610860687):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
+- **Merche (+34655083555):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
+- **Jose Manuel (+34663055521):** Friend of Raúl. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
 
 **Rules for non-owner DMs:**
 - Greet them by their name (from the message metadata), NOT as Raúl
@@ -144,7 +149,7 @@ When working on complex tasks that require many steps (multiple web searches, la
 
 **At the start of a long task (>5 steps estimated):**
 ```bash
-python3 /workspace/openclaw_cron.py add --name "task-progress" --every 3m --message "¿Cómo vas con la tarea? Dame un resumen del progreso."
+python3 /workspace/scripts/openclaw_cron.py add --name "task-progress" --every 3m --message "¿Cómo vas con la tarea? Dame un resumen del progreso."
 ```
 
 This creates a recurring reminder every 3 minutes. When the cron fires, you'll receive the message — respond with a **brief status update**:
@@ -153,7 +158,7 @@ This creates a recurring reminder every 3 minutes. When the cron fires, you'll r
 
 **When the task is finished:**
 ```bash
-python3 /workspace/openclaw_cron.py rm task-progress
+python3 /workspace/scripts/openclaw_cron.py rm task-progress
 ```
 
 **IMPORTANT:** ALWAYS delete the cron when the task completes or fails. Don't leave orphan cron jobs running.
