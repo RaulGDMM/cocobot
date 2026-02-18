@@ -43,10 +43,11 @@ function Save-LlamaSlots {
         $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
         $saved = 0
         foreach ($slot in $slots) {
-            # Save slots that have decoded tokens (active KV data)
+            # Save slots that have meaningful decoded tokens (skip warmup/trivial slots)
+            # Each slot save writes ~2GB to disk, so only save slots with real conversation data
             $decoded = 0
             if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-            if ($decoded -gt 0) {
+            if ($decoded -gt 500) {
                 try {
                     $fname = "slot_${alias}_$($slot.id)"
                     $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
@@ -84,7 +85,8 @@ function Restore-LlamaSlots {
         Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
         return
     }
-    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue
+    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Length -gt 0 }
     if (-not $slotFiles -or $slotFiles.Count -eq 0) {
         Write-Host "  No hay slots guardados para $alias" -ForegroundColor Gray
         return
