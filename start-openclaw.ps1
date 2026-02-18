@@ -55,18 +55,20 @@ function Restore-LlamaSlots {
         Write-Host "  No hay slots guardados para restaurar" -ForegroundColor Gray
         return
     }
-    # Wait for child server to be ready (router may be up before child)
-    Write-Host "  Buscando servidor hijo para restaurar $($slotFiles.Count) slot(s)..." -ForegroundColor Gray
+    # Wait for child server to be ready (router may be up before child loads model into VRAM)
+    Write-Host "  Esperando al servidor hijo para restaurar $($slotFiles.Count) slot(s)..." -ForegroundColor Gray
     $childPort = $null
     for ($i = 0; $i -lt 20; $i++) {
         $childPort = Get-LlamaChildPort
         if ($childPort) { break }
+        if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Cargando modelo en VRAM... ($($i * 3)s)" -ForegroundColor Gray }
         Start-Sleep -Seconds 3
     }
     if (-not $childPort) {
         Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
         return
     }
+    Write-Host "  Servidor hijo detectado (puerto $childPort), esperando a que responda..." -ForegroundColor Gray
     # Wait for child to be responding
     for ($i = 0; $i -lt 10; $i++) {
         try { $null = Invoke-RestMethod -Uri "http://localhost:${childPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
