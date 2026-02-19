@@ -176,6 +176,53 @@ uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "des
 - Mover las páginas con `mv /workspace/mi-web.html /workspace/html/`
 - No dejar páginas HTML en la raíz del workspace
 
+## Generar PDFs
+
+Cuando el usuario pida un PDF, genera el archivo con este script:
+
+```bash
+python3 /workspace/scripts/make_pdf.py --input-file /workspace/mi-texto.txt --title "Mi documento" --theme branded --output /workspace/docs/mi-documento.pdf
+```
+
+También puedes pasar texto inline:
+
+```bash
+python3 /workspace/scripts/make_pdf.py --input-text "Contenido del documento" --title "Resumen" --theme branded --output /workspace/docs/resumen.pdf
+```
+
+Modo sobrio (sin tarjetas de métricas):
+
+```bash
+python3 /workspace/scripts/make_pdf.py --input-file /workspace/mi-texto.txt --title "Informe" --theme branded --stats off --output /workspace/docs/informe-sobrio.pdf
+```
+
+Opciones visuales:
+- `--theme branded` (por defecto): estilo similar a la web (cards + colores)
+- `--theme clean`: estilo más neutro
+- `--stats on` (por defecto): muestra stat cards en líneas con métricas
+- `--stats off`: desactiva stat cards para un documento más formal
+
+Heurística automática recomendada:
+- Informes divulgativos, comparativas, contenido para compartir: `--theme branded --stats on`
+- Informes ejecutivos, actas, propuestas formales, documentación técnica: `--theme clean --stats off`
+- Si el usuario no especifica estilo, usa `--theme branded --stats on`
+- Si el usuario dice "sobrio", "formal", "corporativo" o "sin tarjetas", usa `--theme clean --stats off`
+
+Soporta tablas Markdown reales (no texto plano), por ejemplo:
+
+```text
+| Columna A | Columna B |
+| --- | --- |
+| Valor 1 | Valor 2 |
+```
+
+Reglas:
+- Puedes decir que tienes capacidad para generar PDFs.
+- Solo genera el PDF cuando el usuario lo pida explícitamente.
+- Tras generarlo, comparte la ruta y, si procede, envíalo con `message` como media.
+- Usa siempre ruta dentro de `/workspace/`.
+- Si el usuario pide un estilo formal/sobrio, usa `--stats off`.
+
 ## Generar videos con IA (Google Veo 3.1 Fast)
 
 ⚠️ **SOLO** usar este skill con **PERMISO EXPLÍCITO** del usuario. Los videos cuestan dinero.
@@ -281,22 +328,22 @@ requests.post(f"{url}/api/services/media_player/play_media", headers=headers, js
 
 **⚠️ IMPORTANTE: NO uses la herramienta nativa `cron`. Está deshabilitada porque causa deadlocks. Usa SIEMPRE `exec` con el script Python.**
 
-Para programar recordatorios, usa la herramienta `exec` para ejecutar el script `/workspace/openclaw_cron.py`.
+Para programar recordatorios, usa la herramienta `exec` para ejecutar el script `/workspace/scripts/openclaw_cron.py`.
 
 ### Cómo programar recordatorios
 
 ```bash
-python3 /workspace/openclaw_cron.py add --name "recordatorio-cena" --at 20m --message "Recuerda que tienes que preparar la cena"
+python3 /workspace/scripts/openclaw_cron.py add --name "recordatorio-cena" --at 20m --message "Recuerda que tienes que preparar la cena"
 ```
 
 
 ### Gestionar recordatorios
 ```bash
-python3 /workspace/openclaw_cron.py list
-python3 /workspace/openclaw_cron.py rm <job-id>
-python3 /workspace/openclaw_cron.py disable <job-id>
-python3 /workspace/openclaw_cron.py enable <job-id>
-python3 /workspace/openclaw_cron.py status
+python3 /workspace/scripts/openclaw_cron.py list
+python3 /workspace/scripts/openclaw_cron.py rm <job-id>
+python3 /workspace/scripts/openclaw_cron.py disable <job-id>
+python3 /workspace/scripts/openclaw_cron.py enable <job-id>
+python3 /workspace/scripts/openclaw_cron.py status
 ```
 
 

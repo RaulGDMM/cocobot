@@ -10,7 +10,7 @@ function Get-LlamaChildInfo {
     # Returns @{ Port = ...; Alias = ...; PID = ... } or $null
     $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
     foreach ($proc in $procs) {
-        if ($proc.CommandLine -match '--host\s+127\.0\.0\.1.*--port\s+(\d+)') {
+        if ($proc.CommandLine -match '--host\s+\S+.*--port\s+(\d+)') {
             $port = [int]$Matches[1]
             $alias = $null
             if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
@@ -43,11 +43,17 @@ function Save-LlamaSlots {
         $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
         $saved = 0
         foreach ($slot in $slots) {
-            # Save slots that have meaningful decoded tokens (skip warmup/trivial slots)
-            # Each slot save writes ~2GB to disk, so only save slots with real conversation data
+            # Determine processed token count from slot state
             $decoded = 0
-            if ($slot.next_token) { $decoded = $slot.next_token[0].n_decoded }
-            if ($decoded -gt 500) {
+            if ($slot.n_decoded) { $decoded = [int]$slot.n_decoded }
+            elseif ($slot.next_token) { $decoded = [int]$slot.next_token[0].n_decoded }
+            $prompted = 0
+            if ($slot.n_prompt_tokens_processed) { $prompted = [int]$slot.n_prompt_tokens_processed }
+            $total = [math]::Max($decoded, $prompted)
+            Write-Host "  Slot $($slot.id): decoded=$decoded prompted=$prompted" -ForegroundColor Gray
+            # Save slots with real conversation data (>200 tokens covers system prompt + at least 1 message)
+            # Skip warmup slot which only has ~10 tokens
+            if ($total -gt 200) {
                 try {
                     $fname = "slot_${alias}_$($slot.id)"
                     $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
@@ -209,6 +215,7 @@ else {
             "--models-max",     "1",
             "--models-autoload",
             "--jinja",
+            "--host",           "0.0.0.0",
             "--port",           $llamaPort,
             "--parallel",       "4",
             "--repeat-penalty", "1.1",

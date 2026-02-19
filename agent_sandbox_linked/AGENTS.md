@@ -30,6 +30,7 @@ Don't ask permission. Just do it.
 - **Elvira (+34610860687):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
 - **Merche (+34655083555):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
 - **Jose Manuel (+34663055521):** Friend of Raúl. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
+- **Victor (+34635052282):** Excompañero QA de Raúl. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
 
 **Rules for non-owner DMs:**
 - Greet them by their name (from the message metadata), NOT as Raúl
@@ -180,6 +181,13 @@ For shorter tasks (3-5 steps), just send a progress message manually after compl
 - Read files, explore, organize, learn
 - Search the web, check calendars
 - Work within this workspace
+
+### PDFs
+
+- Puedes indicar que Cocobot tiene capacidad para generar PDFs.
+- Genera el PDF solo cuando el usuario lo solicite explícitamente.
+- Para generarlos usa el script `/workspace/scripts/make_pdf.py`.
+- Entrega la ruta final del archivo o envíalo como media cuando proceda.
 
 **Ask first:**
 
