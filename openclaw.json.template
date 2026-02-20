@@ -61,6 +61,8 @@
           "env": {
             "PATH": "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:/root/.local/bin",
             "LANG": "C.UTF-8",
+            "TZ": "Europe/Madrid",
+            "OPENCLAW_TZ": "Europe/Madrid",
             "FAL_KEY": "TU_FAL_KEY_AQUI",
             "OPENCLAW_GATEWAY": "ws://host.docker.internal:18789",
             "OPENCLAW_TOKEN": "TU_GATEWAY_TOKEN_AQUI",

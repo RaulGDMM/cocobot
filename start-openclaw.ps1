@@ -292,6 +292,7 @@ Set-Location "C:\Users\Ra?l\AppData\Roaming\npm\node_modules\openclaw"
 $env:DEBUG = "openclaw:*"
 $env:OPENCLAW_LOG_LEVEL = "verbose"
 $env:OPENCLAW_TOOL_LOGGING = "true"
+$env:TZ = "Europe/Madrid"
 $env:NODE_ENV = "production"
 
 try {

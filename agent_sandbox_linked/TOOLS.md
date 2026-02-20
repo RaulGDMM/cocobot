@@ -336,6 +336,11 @@ Para programar recordatorios, usa la herramienta `exec` para ejecutar el script 
 python3 /workspace/scripts/openclaw_cron.py add --name "recordatorio-cena" --at 20m --message "Recuerda que tienes que preparar la cena"
 ```
 
+Hora local exacta (evita líos UTC):
+```bash
+python3 /workspace/scripts/openclaw_cron.py add --name "noticias-9am" --at 09:00 --tz Europe/Madrid --message "Revisa noticias de hoy"
+```
+
 
 ### Gestionar recordatorios
 ```bash
@@ -351,6 +356,8 @@ python3 /workspace/scripts/openclaw_cron.py status
 - **--name** es OBLIGATORIO y debe ser único
 - Los jobs --at se autoborran tras ejecutarse. Usa --keep para mantenerlos.
 - El destino WhatsApp se configura automáticamente via $NOTIFY_TO
+- `--at HH:MM` se interpreta en hora local (`--tz`, por defecto `Europe/Madrid`) y se convierte a UTC internamente
+- La entrega usa canal `whatsapp` y `bestEffort` por defecto para no marcar error si hay fallo temporal de canal
 - Cuando un cron se dispara, recibes su --message como turno de agente. Responde normalmente.
 - **NUNCA uses crontab, at, sleep, ni la herramienta nativa cron. Usa SOLO este script.**
 

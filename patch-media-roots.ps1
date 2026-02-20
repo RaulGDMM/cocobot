@@ -27,7 +27,28 @@ $tab = [char]9
 $oldText = 'path.join(home, ".openclaw", "agents")'
 $newText = 'path.join(home, ".openclaw", "agents"),' + $nl + $tab + $tab + 'path.join(home, ".openclaw", "sandboxes"),' + $nl + $tab + $tab + 'path.join(home, ".openclaw", "workspace")'
 
-$files = Get-ChildItem $distDir -Filter "*.js" -Recurse |
+$allJs = Get-ChildItem $distDir -Filter "*.js" -Recurse
+
+# Newer OpenClaw versions centralize this in local-roots-*.js as getDefaultMediaLocalRoots()
+$localRootsFiles = $allJs | Where-Object { $_.Name -like 'local-roots-*.js' }
+$supportsBuiltIn = $false
+if ($localRootsFiles.Count -gt 0) {
+    foreach ($lf in $localRootsFiles) {
+        $lc = [System.IO.File]::ReadAllText($lf.FullName)
+        if ($lc.Contains('path.join(resolvedStateDir, "workspace")') -and $lc.Contains('path.join(resolvedStateDir, "sandboxes")')) {
+            $supportsBuiltIn = $true
+            break
+        }
+    }
+}
+
+if ($supportsBuiltIn) {
+    Write-Host "[OK] OpenClaw ya incluye soporte nativo para workspace/sandboxes en local-roots." -ForegroundColor Green
+    Write-Host "No patch needed on this version." -ForegroundColor Green
+    exit 0
+}
+
+$files = $allJs |
     Select-String "getDefaultLocalRoots" |
     Select-Object -ExpandProperty Path -Unique
 
