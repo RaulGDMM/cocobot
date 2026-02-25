@@ -189,6 +189,26 @@ Mensaje al usuario cuando falla: "No pude crear el recordatorio: [error]. Por fa
 
 ## Generar videos con IA (Google Veo 3.1 Fast)
 
+## Generar imágenes con IA (Nano Banana Pro)
+
+Si el usuario pide generar/editar imágenes, usa Nano Banana Pro con `exec` ejecutando el script del skill en `/workspace/skills/nano-banana-pro`.
+
+**Comando base (generar):**
+```bash
+uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción de la imagen" --filename "./2026-02-25-21-00-imagen.png" --resolution 1K
+```
+
+**Comando base (editar imagen):**
+```bash
+uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "instrucciones de edición" --filename "./2026-02-25-21-00-edit.png" -i "./media/inbound/imagen.jpg" --resolution 2K
+```
+
+Reglas:
+- Usa siempre `exec` con la ruta anterior (NO intentes leer `SKILL.md` fuera de `/workspace`).
+- Si falla una vez por entorno/ruta, informa el error exacto y para.
+- Si genera correctamente, devuelve la ruta del archivo final y envíalo al usuario con `message`.
+- No afirmes "no tengo la herramienta" sin haber probado el comando real.
+
 Puedes generar videos de alta calidad con audio nativo usando **veo-video** (Google Veo 3.1 Fast via FAL.AI).
 
 ### Cómo generar un video:
