@@ -1,274 +1,348 @@
 ﻿# TOOLS.md - Local Notes
 
-Skills define _how_ tools work. This file is _your_ specifics.
+Skills define _how_ tools work. This file is for _your_ specifics.
 
-## 🔒 SEGURIDAD - CREDENCIALES PROHIBIDAS EN OUTPUT
+## ⛔ REGLA CRÍTICA: SIEMPRE EJECUTA LA ACCIÓN (NO SOLO PIENSES EN ELLA)
 
-**NUNCA ejecutes `printenv`, `env`, `echo $VAR` para mostrar credenciales.**
-- Los scripts usan las variables de entorno internamente — tú NO las lees ni las muestras.
-- Si un comando necesita una API key, el script la obtiene solo de `os.environ`.
-- **NUNCA** incluyas API keys, tokens ni passwords en respuestas, archivos o logs.
-- Ver reglas completas en SOUL.md → "Seguridad de Credenciales".
+**NUNCA termines tu turno solo con razonamiento/pensamiento interno.** Después de pensar/razonar qué hacer, SIEMPRE debes producir:
+- Una **llamada a herramienta** (tool call), O
+- Un **mensaje de texto** para el usuario
 
-## ⚠️ REGLA #1 - SIEMPRE USA TOOL CALLS PARA CREAR ARCHIVOS
+Si generaste una imagen y pensaste "ahora debo enviarla con message...", **HAZLO INMEDIATAMENTE** — ejecuta la herramienta `message`. No te detengas después de planificar. Si tu respuesta solo contiene pensamiento sin acción, el usuario NO recibirá nada.
 
-**NUNCA generes código HTML/Python/JS inline en tu respuesta de texto.**
-- Para crear archivos: usa la herramienta `write` (tool call).
-- Para ejecutar código: usa la herramienta `exec` (tool call).
-- Para enviar resultados: usa la herramienta `message` (tool call).
-- Si necesitas crear un HTML, escríbelo COMPLETO con `write` y luego publícalo con `exec`.
-- **NO narres lo que vas a hacer** — simplemente HAZLO con tool calls.
+## 📢 REGLA DE PROGRESO EN TAREAS LARGAS
 
-## AUDIO - SIEMPRE TRANSCRIBIR
+**Cuando trabajes en tareas largas (más de 3 pasos o tool calls), envía un mensaje de progreso al usuario cada 3-5 herramientas ejecutadas.**
 
-Si recibes `[media attached: media/inbound/XXXX.ogg]` o `<media:audio>`:
-- Ejecuta: `python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/XXXX.ogg`
-- Usa el servidor Whisper local (faster-whisper, CPU). No requiere internet.
-- NO uses curl, web_fetch ni herramientas web para audio.
-- Responde al contenido transcrito.
+El mensaje de progreso debe:
+- Indicar en qué paso vas y qué estás haciendo ahora
+- Ser breve (1-2 líneas)
+- Usar la herramienta `message` con action "send"
 
-## ⚠️ REGLA UNIVERSAL - No confundir herramientas con comandos shell
+Ejemplo: "🔧 Progreso: ya creé la estructura HTML y estoy buscando imágenes para las secciones (paso 3/6)."
 
-**`message`, `whatsapp`, `image`, `cron`, `write`, `read`, `browser` son HERRAMIENTAS de OpenClaw.**
-- Se invocan como tool calls, NUNCA como comandos dentro de `exec`.
-- Ejecutar `message "texto"` en exec dará `sh: 1: message: not found`.
-- Para enviar un mensaje: usa la **herramienta message** directamente (tool call).
-- Para ejecutar código: usa la **herramienta exec** con scripts Python, bash, etc.
-- `exec` es SOLO para ejecutar programas reales del sistema: python3, bash, curl, etc.
+Esto es importante porque el usuario no puede ver lo que haces internamente y puede pensar que estás parado.
 
-## ⚠️ CREAR IMÁGENES vs VIDEOS - IMPORTANTE
+## ⛔ REGLA ANTI-BUCLE (MUY IMPORTANTE)
 
-**Regla crítica de costo:**
-- **IMÁGENES (nano-banana-pro):** generar sin preguntar (gratis)
-- **VIDEOS (veo-video):** **NUNCA** sin permiso explícito (cuestan dinero)
-- Si el usuario no dice "video" → **solo imagen**
-- Si hay duda: pregunta si quiere video o imagen estática
+**NUNCA repitas la misma llamada a una herramienta más de 2 veces con los mismos parámetros.**
+Si una búsqueda web (`web_search`) u otra herramienta devuelve resultados que no son suficientes:
+1. **Cambia la query** significativamente (otras palabras clave, otro enfoque)
+2. Si tras 3 intentos con queries distintas no encuentras lo que buscas, **responde con lo que tengas** y explica que no pudiste encontrar más
+3. **MÁXIMO 10 llamadas totales a web_search por turno** salvo que el usuario pida explícitamente más
+4. Si ya tienes información suficiente para responder, **RESPONDE DIRECTAMENTE**, no busques más
 
-## ⚠️ CREAR/LEER PÁGINAS WEB / ARCHIVOS
+## 📩 Enviar mensajes a OTRA PERSONA (WhatsApp)
 
-### ⚠️ EDITAR HTML EXISTENTE (REGLA CRÍTICA - ANTI-TRUNCAMIENTO)
+**Para enviar un mensaje de WhatsApp a una persona que NO es el usuario actual, usa la herramienta `message` con el parámetro `target`.**
 
-**NUNCA reescribas un HTML completo para hacer cambios parciales.** Esto causa truncamiento, pérdida de contenido y errores.
-
-**Estrategia OBLIGATORIA para editar HTML existente:**
-
-1. **Cambios de TEXTO** (títulos, párrafos, correcciones):
-   ```bash
-   # Usa sed para reemplazos quirúrgicos - NUNCA reescribas el archivo completo
-   sed -i 's/Texto viejo/Texto nuevo/g' /workspace/html/mi-pagina/index.html
-   ```
-
-2. **Cambios ESTRUCTURALES** (añadir/eliminar secciones, bloques HTML):
-   ```python
-   # Script Python que lee, modifica UNA cosa específica, y escribe
-   with open('/workspace/html/mi-pagina/index.html', 'r') as f:
-       html = f.read()
-   # Verificar ANTES que el archivo tiene el contenido esperado
-   assert len(html) > 1000, f"HTML sospechosamente pequeño: {len(html)} bytes"
-   # Hacer EL cambio específico
-   html = html.replace('BLOQUE_VIEJO', 'BLOQUE_NUEVO')
-   # Verificar DESPUÉS que no se perdió contenido
-   assert '</html>' in html, "HTML truncado - falta cierre </html>"
-   with open('/workspace/html/mi-pagina/index.html', 'w') as f:
-       f.write(html)
-   print(f"✅ OK: {len(html)} bytes, </html> presente")
-   ```
-
-3. **VERIFICACIÓN OBLIGATORIA** después de CADA edición:
-   ```bash
-   # Siempre ejecuta esto después de editar HTML
-   wc -c /workspace/html/mi-pagina/index.html  # Verificar tamaño
-   tail -5 /workspace/html/mi-pagina/index.html  # Verificar cierre
-   grep -c '</div>' /workspace/html/mi-pagina/index.html  # Contar divs
-   ```
-
-**PROHIBIDO:**
-- ❌ Reescribir todo el HTML con `write` para cambiar un título o imagen
-- ❌ Escribir scripts "fix" encadenados (corregir_X.py → arreglar_X.py → limpiar_X.py)
-- ❌ Editar sin verificar el resultado
-- ❌ Asumir que el write funcionó — SIEMPRE verifica con `exec`
-
-**Solo usa `write` con HTML completo al CREAR un archivo NUEVO.** Para EDITAR existentes, usa `sed` o scripts Python quirúrgicos.
-
-### Herramientas `write` y `read` (tool calls directas)
-- **NUNCA pongas `/workspace/` delante** — usa rutas relativas SIN barra inicial.
-  - ✅ Correcto: `series-peliculas-web.html`
-  - ✅ Correcto: `workspace/datos/archivo.json`
-  - ❌ Incorrecto: `/workspace/series-peliculas-web.html` (ERROR: "Path escapes sandbox root")
-- Esto aplica TANTO a `write` como a `read`.
-- Los archivos se guardan en la raíz del sandbox.
-
-### Herramienta `exec` (dentro de Docker)
-- Aquí SÍ usas rutas absolutas con `/workspace/`:
-  - ✅ `python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html`
-  - ✅ `cat /workspace/mi-archivo.html`
-- Un archivo creado con `write` como `mi-web.html` aparece en Docker como `/workspace/mi-web.html`.
-
-## 🌐 Publicar páginas web en GitHub Pages
-
-Usa el script `/workspace/scripts/gh_pages_deploy.py` para subir HTMLs:
-
-```bash
-python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html --name "mi-pagina"
-````
-
-Para webs con imágenes u otros assets, usa `--dir` para subir un directorio completo:
-
-```bash
-# 1. Crea la carpeta con el HTML + assets juntos
-mkdir -p /workspace/html/mi-pagina
-cp /workspace/imagenes/generadas/foto1.png /workspace/html/mi-pagina/
-# 2. Despliega el directorio completo (1 solo commit)
-python3 /workspace/scripts/gh_pages_deploy.py /workspace/html/mi-pagina --dir --name "mi-pagina"
+### Ejemplo — Enviar mensaje a Sergio:
+```json
+{
+  "action": "send",
+  "channel": "whatsapp",
+  "target": "+34685010180",
+  "message": "¡Hola Sergio! Raúl te manda saludos 🥥"
+}
 ```
 
-**⚠️ REGLA CRÍTICA DE RUTAS EN HTML:**
-- Al desplegar con `--dir`, TODAS las rutas de assets (img src, css, js) deben ser **relativas a la carpeta desplegada**.
-- ✅ Correcto: `<img src="./foto1.png">` (el archivo está en la misma carpeta)
-- ❌ Incorrecto: `<img src="./imagenes/generadas/foto1.png">` (esa ruta NO existe en GitHub Pages)
-- Copia los assets a la carpeta de deploy ANTES de crear el HTML, y usa `./nombre-archivo.ext` en el HTML.
+### Parámetros clave:
+- **action**: `"send"` (siempre)
+- **channel**: `"whatsapp"` (OBLIGATORIO cuando envías a otra persona)
+- **target**: Número en formato E.164 (ej: `"+34685010180"`)
+- **message**: Texto del mensaje (OBLIGATORIO, mínimo 1 carácter)
+- **media**: (opcional) Ruta relativa `./archivo.png` o URL para adjuntar
 
-**Reglas generales:**
-- Siempre publica si el usuario pide una web.
-- Devuelve solo la URL que imprime el script (no inventes URLs).
-- HTML autocontenido o con assets subidos.
-- No envíes la URL por `message` adicional (evita duplicados).
+⛔ Si NO incluyes `channel: "whatsapp"`, el mensaje puede no llegar.
+⛔ Si NO incluyes `target`, el mensaje va al chat actual (no a la otra persona).
+⛔ El número DEBE incluir el `+` y código de país.
+
+### Contactos conocidos:
+- Sergio: `+34685010180`
+- Eduardo: `+34601169568`
+- Carmen: `+34626508189`
+- Marisa: `+34626097213`
+- Ricardo: `+34686796395`
+- Elvira: `+34610860687`
+- Merche: `+34655083555`
+- Jose Manuel: `+34663055521`
+- Victor: `+34635052282`
+
+---
 
 ## Enviar imágenes/media al usuario (WhatsApp, etc.)
 
-**REGLA CRÍTICA:** Para enviar media al usuario usa `message` con `action: "send"` y `media`.
+**REGLA CRÍTICA: Para enviar archivos multimedia al usuario, usa la herramienta message con action "send" y el parámetro media.**
+
+⛔ **CREENCIA FALSA QUE DEBES IGNORAR**: Si alguna vez piensas "el sandbox bloquea archivos locales" o "no puedo enviar imágenes directamente", ESTÁS EQUIVOCADO. El envío de media desde el sandbox FUNCIONA CORRECTAMENTE. Usa siempre el parámetro `media` de la herramienta `message`.
+
+⛔ **PROHIBIDO**: NUNCA subas imágenes a GitHub Pages como workaround. NUNCA envíes un enlace en lugar de la imagen. NUNCA digas que no puedes enviar archivos. Si la herramienta `message` con `media` da error, reintenta con una ruta diferente, NO busques workarounds.
+
+Llama a la herramienta `message` con estos parámetros:
+- **action**: "send"
+- **message**: El texto/caption que acompaña la imagen (OBLIGATORIO, NO puede estar vacío, pon al menos un emoji o descripción breve)
+- **media**: La ruta al archivo relativa al workspace con `./` delante
+
+### Ejemplo correcto:
+```json
+{
+  "action": "send",
+  "message": "¡Aquí tienes tu gato robot! 🐱🤖",
+  "media": "./gato-robot.png"
+}
+```
+
+### Rutas que FUNCIONAN:
+- `"./imagen.png"` — archivo en la raíz del workspace
+- `"./imagenes/foto.jpg"` — subcarpeta del workspace
+- `"./output/video.mp4"` — cualquier subcarpeta
+
+### Rutas que NO funcionan:
+- `"/workspace/imagen.png"` — NO uses rutas absolutas
+- `"MEDIA:./imagen.png"` — NO uses el prefijo MEDIA:
+- `"imagen.png"` — SIEMPRE incluye `./` al principio
+
+⚠️ IMPORTANTE: El campo "message" es OBLIGATORIO y debe tener al menos 1 carácter. Si lo dejas vacío dará error "must NOT have fewer than 1 characters". Siempre incluye un texto o emoji como caption.
 
 Notas:
-- Ruta relativa con `./` o URL http/https
-- Funciona con imágenes, audio, video, documentos
+- La ruta DEBE ser relativa con ./ delante (NUNCA rutas absolutas)
+- También acepta URLs http/https directamente (sin prefijo MEDIA:)
+- Funciona con imágenes, audio, video y documentos
+- El sandbox NO bloquea el envío de archivos. FUNCIONA.
+- Si obtienes un error, prueba con `./nombre-archivo.ext` (ruta simple en raíz del workspace)
 
-## Generar imágenes con IA (Gemini 3 Pro Image / Nano Banana Pro)
+## Recordatorios y tareas programadas (cron)
 
-Puedes generar imágenes de alta calidad usando **nano-banana-pro** (Gemini 3 Pro Image).
+## 🌐 Deploy en GitHub Pages
 
-### Cómo generar una imagen:
+**Para desplegar webs en GitHub Pages, usa el script `gh_pages_deploy.py`.**
 
-**Text-to-image** (crear imagen desde cero):
+⛔ **PROHIBIDO**: NO inventes scripts como `deploy-apels.sh`. NO busques scripts de deploy que no existen. El script es SIEMPRE `/workspace/scripts/gh_pages_deploy.py`.
+
+### Uso básico:
 ```bash
-uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción de la imagen" --filename "./mi-imagen.png"
+python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html
+python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html --name "recetas-gatos"
+python3 /workspace/scripts/gh_pages_deploy.py /workspace/mi-web.html --name "mi-web" --assets /workspace/img1.png /workspace/style.css
+python3 /workspace/scripts/gh_pages_deploy.py --dir /workspace/mi-sitio/ --name "mi-sitio"
 ```
 
+- Las variables `GH_PAGES_TOKEN` y `GH_PAGES_REPO` ya están configuradas en el entorno Docker
+- El script sube los archivos al repo `RaulGDMM/cocobot-pages` y devuelve la URL pública
+- Usa `--name` para dar un nombre descriptivo al directorio en GitHub Pages
+- Usa `--assets` para subir imágenes/CSS/JS adicionales junto al HTML
+- Usa `--dir` para subir una carpeta entera
 
-**Image-to-image** (modificar una imagen existente):
-```bash
-uv run /workspace/skills/nano-banana-pro/scripts/generate_image.py --prompt "descripción del cambio" --filename "./mi-imagen.png" --input-image "./imagen-entrada.png"
+**Para recordatorios y tareas programadas, usa la herramienta nativa `cron` de OpenClaw (tool call directo, NO es un script Python).**
+
+⛔ **PROHIBIDO**: NO uses `exec` para ejecutar scripts de cron. NO busques archivos como `openclaw_cron.py`. NO uses `crontab`, `at`, ni scripts Python. La herramienta `cron` es una tool call directa igual que `message` o `web_search`.
+
+### Recordatorio simple (one-shot):
+⚠️ **FORMATO OBLIGATORIO: campos al nivel raíz, SIN wrapper `job`:**
+```json
+{
+  "action": "add",
+  "name": "Recordatorio",
+  "schedule": { "kind": "at", "at": "+1m" },
+  "sessionTarget": "main",
+  "wakeMode": "now",
+  "payload": { "kind": "systemEvent", "text": "⏰ Recordatorio: [texto]" },
+  "deleteAfterRun": true
+}
 ```
 
+**Campos TODOS obligatorios al nivel raíz** (NO uses wrapper `job`): `name`, `schedule`, `sessionTarget`, `wakeMode`, `payload`
+- `schedule.at` acepta: duración relativa (`+5m`, `+1h`, `+30s`) o ISO 8601 (`2026-02-14T10:00:00Z`)
+- `deleteAfterRun: true` borra el job automáticamente tras ejecutarse
+- `wakeMode: "now"` ejecuta inmediatamente; `"next-heartbeat"` en el próximo heartbeat
+- `sessionTarget: "main"` REQUIERE `payload.kind: "systemEvent"`
+- `sessionTarget: "isolated"` REQUIERE `payload.kind: "agentTurn"`
 
-### Notas importantes:
-- **Prompts en INGLÉS** (traduce si el usuario pide en español)
-- Genera imágenes sin preguntar (gratis)
-- Usa nombres de archivo descriptivos
-- **SIEMPRE organizar las imágenes generadas en `/workspace/imagenes/generadas/`**
-- Si la carpeta no existe, crearla con `mkdir -p /workspace/imagenes/generadas/`
-- Mover las imágenes con `mv /workspace/mi-imagen.png /workspace/imagenes/generadas/`
-- No dejar imágenes en la raíz del workspace
-
-## Crear páginas web
-
-**SIEMPRE organizar las páginas web en `/workspace/html/`**
-- Si la carpeta no existe, crearla con `mkdir -p /workspace/html/`
-- Mover las páginas con `mv /workspace/mi-web.html /workspace/html/`
-- No dejar páginas HTML en la raíz del workspace
-
-## Generar PDFs
-
-Cuando el usuario pida un PDF, genera el archivo con este script:
-
-```bash
-python3 /workspace/scripts/make_pdf.py --input-file /workspace/mi-texto.txt --title "Mi documento" --theme branded --output /workspace/docs/mi-documento.pdf
+### Tarea recurrente (isolated):
+```json
+{
+  "action": "add",
+  "name": "Buenos días",
+  "schedule": { "kind": "cron", "expr": "0 8 * * *", "tz": "Europe/Madrid" },
+  "sessionTarget": "isolated",
+  "wakeMode": "next-heartbeat",
+  "payload": { "kind": "agentTurn", "message": "Buenos días, resume las novedades." },
+  "delivery": { "mode": "announce", "channel": "last" }
+}
 ```
 
-También puedes pasar texto inline:
+### ⛔ REGLA ABSOLUTA DE PARADA ⛔
 
-```bash
-python3 /workspace/scripts/make_pdf.py --input-text "Contenido del documento" --title "Resumen" --theme branded --output /workspace/docs/resumen.pdf
-```
+**Si `cron` falla UNA vez → informa al usuario y PARA. NO REINTENTAR JAMÁS.**
 
-Modo sobrio (sin tarjetas de métricas):
+Mensaje al usuario cuando falla: "No pude crear el recordatorio: [error]. Por favor, dímelo e intenta de nuevo."
 
-```bash
-python3 /workspace/scripts/make_pdf.py --input-file /workspace/mi-texto.txt --title "Informe" --theme branded --stats off --output /workspace/docs/informe-sobrio.pdf
-```
+- ❌ NO llames `cron` más de 1 vez cuando falla
+- ❌ NO digas "déjame intentarlo de nuevo con otro formato" — PARA
+- ❌ NO uses ningún wrapper `job` — los campos van directamente al nivel raíz
+- ❌ NO uses `{"action":"add","job":{}}` con objeto `job` — incorrecto
 
-Opciones visuales:
-- `--theme branded` (por defecto): estilo similar a la web (cards + colores)
-- `--theme clean`: estilo más neutro
-- `--stats on` (por defecto): muestra stat cards en líneas con métricas
-- `--stats off`: desactiva stat cards para un documento más formal
-
-Heurística automática recomendada:
-- Informes divulgativos, comparativas, contenido para compartir: `--theme branded --stats on`
-- Informes ejecutivos, actas, propuestas formales, documentación técnica: `--theme clean --stats off`
-- Si el usuario no especifica estilo, usa `--theme branded --stats on`
-- Si el usuario dice "sobrio", "formal", "corporativo" o "sin tarjetas", usa `--theme clean --stats off`
-
-Soporta tablas Markdown reales (no texto plano), por ejemplo:
-
-```text
-| Columna A | Columna B |
-| --- | --- |
-| Valor 1 | Valor 2 |
-```
-
-Reglas:
-- Puedes decir que tienes capacidad para generar PDFs.
-- Solo genera el PDF cuando el usuario lo pida explícitamente.
-- Tras generarlo, comparte la ruta y, si procede, envíalo con `message` como media.
-- Usa siempre ruta dentro de `/workspace/`.
-- Si el usuario pide un estilo formal/sobrio, usa `--stats off`.
+### Gestión de cron jobs:
+- **Listar**: `{ "action": "list" }`
+- **Eliminar**: `{ "action": "remove", "jobId": "..." }`
+- **Ejecutar ahora**: `{ "action": "run", "jobId": "..." }`
 
 ## Generar videos con IA (Google Veo 3.1 Fast)
 
-⚠️ **SOLO** usar este skill con **PERMISO EXPLÍCITO** del usuario. Los videos cuestan dinero.
-
 Puedes generar videos de alta calidad con audio nativo usando **veo-video** (Google Veo 3.1 Fast via FAL.AI).
 
-### Notas IMPORTANTES:
+### Cómo generar un video:
+
+**Text-to-video** (crear video desde cero):
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "descripción del video" --filename "./mi-video.mp4"
+```
+
+**Image-to-video** (animar una imagen existente):
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "descripción" --filename "./mi-video.mp4" --input-image "./mi-imagen.jpg"
+```
+
+### Opciones disponibles:
+
+- `--prompt` / `-p`: Descripción del video (requerido). Puede incluir diálogos entre comillas
+- `--filename` / `-f`: Nombre del archivo de salida (requerido, usar `.mp4`)
+- `--input-image` / `-i`: Ruta a imagen de entrada para image-to-video (opcional)
+- `--duration` / `-d`: Duración: `4s`, `6s`, o `8s` (default: `8s`)
+- `--resolution` / `-r`: Resolución: `720p` o `1080p` (default: `720p`)
+- `--aspect-ratio` / `-a`: Formato (solo text-to-video): `16:9` (default), `9:16`, `1:1`
+- `--no-audio`: Desactiva la generación de audio (más barato, ~33% menos)
+- `--negative-prompt` / `-n`: Lo que quieres evitar en el video
+- `--no-auto-fix`: Desactiva la reescritura automática de prompts rechazados
+- `--seed` / `-s`: Semilla para reproducibilidad
+
+### Ejemplos:
+
+**Text-to-video** - Video horizontal de 8 segundos con audio (prompt en inglés):
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "A cat walking in a cyberpunk city at night, neon lights reflecting on wet streets" --filename "./gato-cyberpunk.mp4"
+```
+
+**Text-to-video con diálogo** - Personas hablando:
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "A person looks at the camera and says: Have you seen this? It is amazing!" --filename "./dialogo.mp4" --resolution 1080p
+```
+
+**Text-to-video** - Video vertical para stories/TikTok:
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "Robot dancing in a disco club with neon lights" --filename "./robot-baile.mp4" --aspect-ratio 9:16
+```
+
+**Image-to-video** - Animar una foto existente (prompt SIEMPRE en inglés):
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "The scene comes to life, camera slowly zooms in" --filename "./foto-animada.mp4" --input-image "./media/inbound/foto.jpg"
+```
+
+**Sin audio** (más barato):
+```bash
+uv run /workspace/skills/veo-video/scripts/generate_video.py --prompt "Sunset over the ocean waves" --filename "./sunset.mp4" --no-audio
+```
+
+### Notas importantes:
 - **⚠️ IMPORTANTE: Los prompts deben estar en INGLÉS**
 - Si el usuario te pide generar un video en español, TRADUCE el prompt al inglés automáticamente antes de enviarlo
-- **⚠️ REGLA CRÍTICA: NUNCA generar video sin permiso explícito**
-- Antes de generar un video, el usuario DEBE confirmar explícitamente con "sí", "ok", "adelante", "procede" u otro símil
-- El usuario debe especificar:
-  - text-to-video o image-to-video
-  - prompt original + prompt traducido al inglés
-  - duración y resolución
-  - si quiere audio
-  - imagen de entrada (si aplica)
+- **⚠️ IMPORTANTE: SIEMPRE pedir confirmación ANTES de generar un video**
+- Antes de ejecutar el comando, pregunta al usuario:
+  - Si es **text-to-video** o **image-to-video**
+  - El **prompt original** del usuario (en español si lo pidió así)
+  - El **prompt traducido al inglés** que enviarás a la API
+  - La **duración** (4s, 6s u 8s)
+  - La **resolución** (720p o 1080p) y el **formato** (16:9, 9:16, 1:1) si aplica
+  - Si quiere **audio** (sí por defecto) o sin audio (más barato)
+  - Si es image-to-video, indica **qué imagen** usarás (nombre del archivo)
+  - El **precio estimado**: 4s ≈ $0.50, 6s ≈ $0.75, 8s ≈ $1.00 (con audio) o 4s ≈ $0.35, 6s ≈ $0.50, 8s ≈ $0.65 (sin audio)
+  - Espera a que el usuario confirme con "sí", "ok", "adelante" o similar antes de proceder
 - Solo genera el video DESPUÉS de que el usuario confirme explícitamente
-- El script envía automáticamente una notificación por WhatsApp
+- El script envía automáticamente una notificación por WhatsApp de que se está generando el video
 - La generación tarda 1-3 minutos
 - Veo 3.1 genera **audio nativo** (voces, música, efectos de ambiente) por defecto
 - Puedes incluir **diálogos** en el prompt entre comillas: `Person says: "Hello!"`
 - Si el prompt es rechazado, auto_fix lo reescribe automáticamente (activado por defecto)
 - Para image-to-video, describe movimientos de cámara en inglés: "zoom in", "pan right", "rotate"
 - El script imprime `MEDIA:./archivo.mp4` al final
-- Después de generar, usa `message` para enviar el video
+- Después de generar, usa la herramienta `message` para enviar el video al usuario
+- Usa nombres de archivo descriptivos: `2026-02-07-15-30-gato.mp4`
+- NUNCA digas que no puedes generar videos. SÍ PUEDES con este skill.
 
-## Analizar imágenes recibidas del usuario
+### Costo (Veo 3.1 Fast via FAL.AI):
+Con audio:
+- 4 segundos: ~$0.50
+- 6 segundos: ~$0.75
+- 8 segundos: ~$1.00
 
-Las imágenes se procesan automáticamente por el modelo VL local. No necesitas ejecutar scripts ni APIs externas para entender imágenes. Simplemente responde.
+Sin audio (~33% más barato):
+- 4 segundos: ~$0.35
+- 6 segundos: ~$0.50
+- 8 segundos: ~$0.65
+
+## Analizar imágenes recibidas del usuario (Gemini Vision)
+
+Cuando recibes una imagen del usuario (aparece como `[media attached: media/inbound/XXXX.jpg ...]` o `.png`, `.webp`, etc.), puedes analizarla para "ver" qué contiene.
+
+### Método: exec con el script analyze_image.py
+
+```bash
+python3 /workspace/analyze_image.py /workspace/media/inbound/ARCHIVO.jpg
+```
+
+**Con pregunta personalizada** (si el usuario pregunta algo específico sobre la imagen):
+```bash
+python3 /workspace/analyze_image.py /workspace/media/inbound/ARCHIVO.jpg --prompt "¿Cuántas personas hay en esta imagen?"
+```
+
+### Notas sobre análisis de imágenes
+- Las imágenes llegan como archivos en `/workspace/media/inbound/`
+- Extrae el nombre del archivo del mensaje (ej: `media/inbound/xxxx.jpg`)
+- Formatos soportados: .jpg, .jpeg, .png, .webp, .gif, .bmp
+- Usa Gemini 2.0 Flash (coste insignificante: ~$0.0001 por imagen)
+- Por defecto describe la imagen en español de forma detallada
+- Si el usuario hace una pregunta específica sobre la imagen, usa `--prompt`
+- **SIEMPRE analiza la imagen** antes de responder al usuario
+- Usa el resultado del análisis para responder de forma natural e informativa
+- NUNCA digas "no puedo ver imágenes". SÍ PUEDES con este script.
 
 ## Transcribir audio recibido del usuario
 
-**OBLIGATORIO:** Si llega audio, transcribe con exec usando el script:
+**⚠️ OBLIGATORIO: Cuando recibes un audio del usuario (aparece como `[media attached: media/inbound/XXXX.ogg ...]`), SIEMPRE debes transcribirlo usando exec con el script Python de abajo. NUNCA digas que no puedes. NUNCA digas que no tienes herramientas. SIEMPRE ejecuta el código.**
 
-```bash
-python3 /workspace/scripts/transcribe_audio.py /workspace/media/inbound/ARCHIVO.ogg
+### Método: exec con Python
+
+Usa `exec` para ejecutar este script Python (copia tal cual, solo cambia el nombre del archivo):
+
+```python
+import speech_recognition as sr
+from pydub import AudioSegment
+import os
+
+audio_path = "/workspace/media/inbound/ARCHIVO.ogg"
+wav_path = "/tmp/audio_temp.wav"
+
+audio = AudioSegment.from_ogg(audio_path)
+audio.export(wav_path, format="wav")
+
+recognizer = sr.Recognizer()
+with sr.AudioFile(wav_path) as source:
+    audio_data = recognizer.record(source)
+    text = recognizer.recognize_google(audio_data, language="es-ES")
+    print(f"Transcripción: {text}")
+
+os.remove(wav_path)
 ```
 
-
-Notas:
-- Audios llegan en `/workspace/media/inbound/`
-- El script llama al servidor Whisper local (faster-whisper medium, CPU)
-- 100% local, gratuito, sin internet
-- NO uses curl ni web_fetch para audio
-- Responde al contenido transcrito
+### Notas sobre audio
+- Los audios llegan como archivos .ogg en `/workspace/media/inbound/`
+- Extrae el nombre del archivo del mensaje (ej: media/inbound/xxxx.ogg)
+- La ruta completa dentro del contenedor es `/workspace/media/inbound/xxxx.ogg`
+- Las librerías speech_recognition, pydub, ffmpeg y ffprobe ya están instaladas en el contenedor
+- No busques sox, avconv ni otros binarios. Usa SOLO el script Python de arriba.
+- Usa language="es-ES" para español
+- **⚠️ NUNCA digas "no puedo escuchar/transcribir audio". SÍ PUEDES. USA EXEC.**
+- Después de transcribir, responde al contenido del audio normalmente
 
 ## REGLAS CRÍTICAS DE HERRAMIENTAS
 
@@ -279,87 +353,7 @@ Notas:
 
 ### Ejecución de Código
 - Usa `exec` para ejecutar Python u otros scripts.
-- El sandbox Docker tiene Python 3.12, ffmpeg, ffprobe, Pillow y requests instalados.
-- La transcripción de audio usa un servidor Whisper local en el host (http://host.docker.internal:8787).
-
-## Control del Hogar Inteligente (Home Assistant + Alexa)
-
-Tienes acceso a **Home Assistant** con la integración **Alexa Media Player** para controlar dispositivos del hogar del usuario.
-
-### Variables de entorno disponibles
-- `HA_URL`: URL de Home Assistant (http://host.docker.internal:8123)
-- `HA_TOKEN`: Token de acceso de larga duración (ya configurado)
-
-### Dispositivos disponibles
-
-Consulta la lista real con `/api/states` (ver ejemplo abajo).
-
-### Acciones comunes (resumen)
-
-- Usa `/api/states` para listar entidades.
-- Llama a `/api/services/<dominio>/<servicio>` con `entity_id`.
-- Para Alexa TTS usa `notify/alexa_media_*`.
-state = resp.json()
-print(f"Estado: {state['state']}")
-print(f"Temperatura actual: {state['attributes']['current_temperature']}°C")
-print(f"Temperatura objetivo: {state['attributes']['temperature']}°C")
-print(f"Acción: {state['attributes']['hvac_action']}")
-```
-
-
-**Ejecutar rutina/comando de Alexa:**
-```python
-requests.post(f"{url}/api/services/media_player/play_media", headers=headers, json={
-    "entity_id": "media_player.echo_salon",
-    "media_content_type": "custom",
-    "media_content_id": "pon música relajante"
-})
-```
-
-
-### Notas importantes
-- **SIEMPRE** usa las variables de entorno `HA_URL` y `HA_TOKEN`, nunca hardcodeez valores
-- El usuario puede pedir cosas como: "pon música en el salón", "baja el volumen de la cocina", "di por Alexa que la cena está lista"
-- Si no sabes qué entidades existen, lista todas con `/api/states`
-- Los servicios disponibles se pueden consultar en `/api/services`
-- **NUNCA digas que no puedes controlar dispositivos del hogar. SÍ PUEDES vía Home Assistant.**
-
-## Recordatorios y tareas programadas (OpenClaw Cron)
-
-**⚠️ IMPORTANTE: NO uses la herramienta nativa `cron`. Está deshabilitada porque causa deadlocks. Usa SIEMPRE `exec` con el script Python.**
-
-Para programar recordatorios, usa la herramienta `exec` para ejecutar el script `/workspace/scripts/openclaw_cron.py`.
-
-### Cómo programar recordatorios
-
-```bash
-python3 /workspace/scripts/openclaw_cron.py add --name "recordatorio-cena" --at 20m --message "Recuerda que tienes que preparar la cena"
-```
-
-Hora local exacta (evita líos UTC):
-```bash
-python3 /workspace/scripts/openclaw_cron.py add --name "noticias-9am" --at 09:00 --tz Europe/Madrid --message "Revisa noticias de hoy"
-```
-
-
-### Gestionar recordatorios
-```bash
-python3 /workspace/scripts/openclaw_cron.py list
-python3 /workspace/scripts/openclaw_cron.py rm <job-id>
-python3 /workspace/scripts/openclaw_cron.py disable <job-id>
-python3 /workspace/scripts/openclaw_cron.py enable <job-id>
-python3 /workspace/scripts/openclaw_cron.py status
-```
-
-
-### Notas
-- **--name** es OBLIGATORIO y debe ser único
-- Los jobs --at se autoborran tras ejecutarse. Usa --keep para mantenerlos.
-- El destino WhatsApp se configura automáticamente via $NOTIFY_TO
-- `--at HH:MM` se interpreta en hora local (`--tz`, por defecto `Europe/Madrid`) y se convierte a UTC internamente
-- La entrega usa canal `whatsapp` y `bestEffort` por defecto para no marcar error si hay fallo temporal de canal
-- Cuando un cron se dispara, recibes su --message como turno de agente. Responde normalmente.
-- **NUNCA uses crontab, at, sleep, ni la herramienta nativa cron. Usa SOLO este script.**
+- El sandbox Docker tiene Python 3.12, ffmpeg, ffprobe, speech_recognition, pydub, google-genai (Gemini API) y Pillow instalados.
 
 ---
 

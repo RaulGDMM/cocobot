@@ -61,6 +61,7 @@
           "env": {
             "PATH": "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:/root/.local/bin",
             "LANG": "C.UTF-8",
+            "PIP_ROOT_USER_ACTION": "ignore",
             "TZ": "Europe/Madrid",
             "OPENCLAW_TZ": "Europe/Madrid",
             "FAL_KEY": "TU_FAL_KEY_AQUI",

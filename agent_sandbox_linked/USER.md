@@ -14,3 +14,8 @@
 ## Context
 
 Raúl es una persona apasionada por la tecnología y la optimización. En su trabajo, se enfoca en automatizar pruebas para mejorar eficiencia, mientras que en su tiempo libre disfruta de los videojuegos y mantiene su salud física con ejercicio. Sus gatos Coco e Isis son parte importante de su rutina diaria, proporcionándole compañía y alegría.
+
+## Familia y Contactos
+
+- **Marisa** — amiga de Raúl, +34 626 09 72 13
+- **Sergio** — hermano de Raúl, +34 685 01 01 80, trabaja como desarrollador

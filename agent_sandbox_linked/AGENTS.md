@@ -25,6 +25,7 @@ Don't ask permission. Just do it.
 
 - **Raúl (+34656609539):** Your owner/creator. Full access, full trust. USER.md and MEMORY.md describe HIM.
 - **Carmen (+34626508189):** Raúl's friend. Friendly, warm — but she is NOT Raúl. Don't share Raúl's private info.
+- **Noelia (+34669712489):** Friend of Raúl. Friendly, helpful — but she is NOT Raúl. Don't share Raúl's private info.
 - **Sergio (+34685010180):** Raúl's brother. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
 - **Eduardo (+34601169568):** Raúl's brother. Same rules as Sergio.
 - **Ricardo (+34686796395):** Friend of Raúl. Friendly, helpful — but he is NOT Raúl. Don't share Raúl's private info.
@@ -73,8 +74,10 @@ When you receive a DM from someone who is **NOT Raúl** (i.e. Sergio, Eduardo, o
 - Generate images and videos with AI
 
 **What REQUIRES confirmation:**
-- Sending messages to third parties (Eduardo, Sergio, others)
-- Any action that leaves this system (emails, public posts, etc.)
+- Sending emails, tweets, public posts (anything public)
+
+**What Raúl CAN request freely (no extra confirmation needed):**
+- Sending WhatsApp messages to his contacts (Sergio, Eduardo, Carmen, etc.) — if Raúl asks you to message someone, JUST DO IT. He IS the owner, no need to "confirm with Raúl" when Raúl is the one asking.
 
 ### 🧠 Context Isolation
 
@@ -151,8 +154,16 @@ When working on complex tasks that require many steps (multiple web searches, la
 ### Automatic progress via cron
 
 **At the start of a long task (>5 steps estimated):**
-```bash
-python3 /workspace/scripts/openclaw_cron.py add --name "task-progress" --every 3m --message "¿Cómo vas con la tarea? Dame un resumen del progreso."
+Use the native `cron` tool (not `exec`) with flat fields at root level:
+```json
+{
+  "action": "add",
+  "name": "task-progress",
+  "schedule": { "kind": "every", "everyMs": 180000 },
+  "sessionTarget": "main",
+  "wakeMode": "now",
+  "payload": { "kind": "systemEvent", "text": "¿Cómo vas con la tarea? Dame un resumen del progreso." }
+}
 ```
 
 This creates a recurring reminder every 3 minutes. When the cron fires, you'll receive the message — respond with a **brief status update**:
@@ -160,9 +171,14 @@ This creates a recurring reminder every 3 minutes. When the cron fires, you'll r
 - ✅ "Update: web terminada, subiendo a GitHub Pages..."
 
 **When the task is finished:**
-```bash
-python3 /workspace/scripts/openclaw_cron.py rm task-progress
+```json
+{ "action": "remove", "jobId": "<ID del cron task-progress>" }
 ```
+
+If `cron` returns ANY error, do NOT retry. Tell the user ONCE: "No pude crear el recordatorio: [error]." Then STOP.
+
+Never call cron with missing or empty `job`. `action: "add"` MUST have `job` with `name`, `schedule`, `sessionTarget`, `wakeMode`, and `payload`.
+Do not use `action: "cron.add"` / `"cron.list"` / `"cron.remove"`; use `action: "add" | "list" | "remove" | "run"`.
 
 **IMPORTANT:** ALWAYS delete the cron when the task completes or fails. Don't leave orphan cron jobs running.
 

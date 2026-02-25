@@ -1,23 +1,62 @@
 # OpenClaw Startup Script
+# ---- CONFIGURACION ----
+# Backend de modelo: "lm-studio" o "llama-server"
+$useBackend = "lm-studio"   # Cambiar a "llama-server" para volver al backend anterior
+# -----------------------
+
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  OpenClaw Startup Script" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "  Backend: $useBackend" -ForegroundColor Gray
 Write-Host ""
+
+# Keep linked workspace synced with the latest main sandbox
+try {
+    $syncScript = Join-Path $PSScriptRoot "sync-agent-sandbox-link.ps1"
+    if (Test-Path $syncScript) {
+        & $syncScript | Out-Null
+    }
+} catch {
+    Write-Host "[sync-link] Aviso: no se pudo sincronizar agent_sandbox_linked ($($_.Exception.Message))" -ForegroundColor Yellow
+}
 
 # --- Helper functions for KV cache slot persistence ---
 
 function Get-LlamaChildInfo {
     # Returns @{ Port = ...; Alias = ...; PID = ... } or $null
+    # Prefer real model workers (alias present and not draft) over router/no-alias entries.
     $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
+    $fallback = $null
     foreach ($proc in $procs) {
         if ($proc.CommandLine -match '--host\s+\S+.*--port\s+(\d+)') {
             $port = [int]$Matches[1]
             $alias = $null
             if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
-            return @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
+            $candidate = @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
+            if ($alias -and $alias -notmatch 'draft') {
+                return $candidate
+            }
+            if (-not $fallback) { $fallback = $candidate }
         }
     }
-    return $null
+    return $fallback
+}
+
+function Get-ActiveModelAliasFromApi {
+    param([int]$Port)
+    if (-not $Port) { return $null }
+    try {
+        $models = Invoke-RestMethod -Uri "http://localhost:${Port}/v1/models" -Method Get -TimeoutSec 5
+        $modelId = ($models.data | Where-Object { $_.id -ne "default" -and $_.id -notmatch "draft" } | Select-Object -First 1).id
+        if (-not $modelId) {
+            $modelId = ($models.data | Where-Object { $_.id -ne "default" } | Select-Object -First 1).id
+        }
+        if (-not $modelId) { return $null }
+        # sanitize for slot filename use
+        return ($modelId -replace '[^A-Za-z0-9._-]', '_')
+    } catch {
+        return $null
+    }
 }
 
 function Get-LlamaChildPort {
@@ -35,8 +74,14 @@ function Save-LlamaSlots {
     }
     $alias = $child.Alias
     if (-not $alias -or $alias -match 'draft') {
-        Write-Host "[cleanup] Modelo draft o sin alias, omitiendo save" -ForegroundColor Yellow
-        return
+        $aliasFromApi = Get-ActiveModelAliasFromApi -Port $child.Port
+        if ($aliasFromApi) {
+            $alias = $aliasFromApi
+            Write-Host "[cleanup] Alias de proceso no util; usando alias desde API: $alias" -ForegroundColor Gray
+        } else {
+            Write-Host "[cleanup] Modelo draft o sin alias, omitiendo save" -ForegroundColor Yellow
+            return
+        }
     }
     Write-Host "[cleanup] Guardando KV cache de slots a disco ($alias)..." -ForegroundColor Yellow
     try {
@@ -88,8 +133,14 @@ function Restore-LlamaSlots {
     }
     $alias = $child.Alias
     if (-not $alias -or $alias -match 'draft') {
-        Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
-        return
+        $aliasFromApi = Get-ActiveModelAliasFromApi -Port $child.Port
+        if ($aliasFromApi) {
+            $alias = $aliasFromApi
+            Write-Host "  Alias de proceso no util; usando alias desde API: $alias" -ForegroundColor Gray
+        } else {
+            Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
+            return
+        }
     }
     $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
                  Where-Object { $_.Length -gt 0 }
@@ -185,67 +236,83 @@ else {
 
 Write-Host ""
 
-# 2. Comprobar y arrancar llama-server Router
-Write-Host "[2/4] Comprobando llama-server Router..." -ForegroundColor Yellow
-
-$llamaServerExe = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
-$modelsDir       = Join-Path $PSScriptRoot "models"
-$modelsPreset    = Join-Path $PSScriptRoot "models.ini"
-$llamaPort       = 8086
-
-if (-not (Test-Path $llamaServerExe)) {
-    Write-Host "[!] No se encuentra llama-server.exe" -ForegroundColor Red
-    Write-Host "    Ruta: $llamaServerExe" -ForegroundColor Yellow
+# 2. Comprobar backend de modelo
+if ($useBackend -eq "lm-studio") {
+    Write-Host "[2/4] Comprobando LM Studio (puerto 1234)..." -ForegroundColor Yellow
+    $lmStudioPort = 1234
+    $lmStudioReady = $false
+    try {
+        $models = Invoke-RestMethod -Uri "http://localhost:${lmStudioPort}/v1/models" -Method Get -TimeoutSec 5 -ErrorAction Stop
+        $modelCount = $models.data.Count
+        $primaryModel = ($models.data | Where-Object { $_.id -match 'qwen3\.5' } | Select-Object -First 1).id
+        if (-not $primaryModel) { $primaryModel = $models.data[0].id }
+        Write-Host "[OK] LM Studio respondiendo ($modelCount modelo(s) cargados, principal: $primaryModel)" -ForegroundColor Green
+        $lmStudioReady = $true
+    } catch {
+        Write-Host "[!] LM Studio no responde en puerto $lmStudioPort" -ForegroundColor Red
+        Write-Host "    Asegurate de que LM Studio esta corriendo con el modelo cargado" -ForegroundColor Yellow
+        Write-Host "    Modelo esperado: qwen3.5-27b (Qwen 3.5 27B - vision + reasoning)" -ForegroundColor Yellow
+    }
 }
 else {
-    # Check if already running
-    $llamaRunning = $false
-    try { $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; $llamaRunning = $true } catch {}
+    # --- Backend: llama-server Router (desactivado por defecto) ---
+    Write-Host "[2/4] Comprobando llama-server Router..." -ForegroundColor Yellow
+    $llamaServerExe = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
+    $modelsDir       = Join-Path $PSScriptRoot "models"
+    $modelsPreset    = Join-Path $PSScriptRoot "models.ini"
+    $llamaPort       = 8086
 
-    if ($llamaRunning) {
-        Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
+    if (-not (Test-Path $llamaServerExe)) {
+        Write-Host "[!] No se encuentra llama-server.exe" -ForegroundColor Red
+        Write-Host "    Ruta: $llamaServerExe" -ForegroundColor Yellow
     }
     else {
-        Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
-        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-        if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
-        $llamaArgs = @(
-            "--models-dir",     $modelsDir,
-            "--models-preset",  $modelsPreset,
-            "--models-max",     "1",
-            "--models-autoload",
-            "--jinja",
-            "--host",           "0.0.0.0",
-            "--port",           $llamaPort,
-            "--parallel",       "4",
-            "--repeat-penalty", "1.1",
-            "--repeat-last-n",  "256",
-            "--slot-save-path", $slotCachePath
-        )
-        Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
-        Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
-        $maxWait = 120
-        $waited = 0
-        $llamaReady = $false
-        while ($waited -lt $maxWait) {
-            Start-Sleep -Seconds 3
-            $waited += 3
-            try {
-                $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
-                $llamaReady = $true
-                break
-            } catch {}
-            Write-Host "  Cargando modelo... ($waited/$maxWait segundos)" -ForegroundColor Gray
-        }
-        if ($llamaReady) {
-            Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
-            # Force model load into VRAM (otherwise it lazy-loads on first message)
-            Invoke-LlamaWarmup -Port $llamaPort
-            # Restore saved KV cache slots from previous session
-            Restore-LlamaSlots -CachePath $slotCachePath
+        $llamaRunning = $false
+        try { $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; $llamaRunning = $true } catch {}
+
+        if ($llamaRunning) {
+            Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
         }
         else {
-            Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
+            Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
+            $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+            if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
+            $llamaArgs = @(
+                "--models-dir",     $modelsDir,
+                "--models-preset",  $modelsPreset,
+                "--models-max",     "1",
+                "--models-autoload",
+                "--jinja",
+                "--host",           "0.0.0.0",
+                "--port",           $llamaPort,
+                "--parallel",       "4",
+                "--repeat-penalty", "1.1",
+                "--repeat-last-n",  "256",
+                "--slot-save-path", $slotCachePath
+            )
+            Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
+            Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
+            $maxWait = 120
+            $waited = 0
+            $llamaReady = $false
+            while ($waited -lt $maxWait) {
+                Start-Sleep -Seconds 3
+                $waited += 3
+                try {
+                    $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
+                    $llamaReady = $true
+                    break
+                } catch {}
+                Write-Host "  Cargando modelo... ($waited/$maxWait segundos)" -ForegroundColor Gray
+            }
+            if ($llamaReady) {
+                Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
+                Invoke-LlamaWarmup -Port $llamaPort
+                Restore-LlamaSlots -CachePath $slotCachePath
+            }
+            else {
+                Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
+            }
         }
     }
 }
@@ -281,6 +348,8 @@ Write-Host ""
 
 # 4. Arrancar OpenClaw Gateway
 Write-Host "[4/4] Iniciando OpenClaw Gateway..." -ForegroundColor Yellow
+Write-Host "  Canal: Telegram (bot Cocobot)" -ForegroundColor Gray
+Write-Host "  Modelo: Qwen 3.5 27B (LM Studio, vision + reasoning)" -ForegroundColor Gray
 Write-Host "  Modo: VERBOSE + TOOL LOGGING" -ForegroundColor Gray
 Write-Host "  Presiona Ctrl+C para detener" -ForegroundColor Gray
 Write-Host ""
@@ -300,16 +369,17 @@ try {
 }
 finally {
     Write-Host ""
-    # Save KV cache slots before stopping
-    $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-    Save-LlamaSlots -CachePath $slotCachePath
-    # Cleanup: stop llama-server to free VRAM
-    $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
-    if ($llamaProcs) {
-        Write-Host "[cleanup] Deteniendo llama-server ($($llamaProcs.Count) proceso(s))..." -ForegroundColor Yellow
-        $llamaProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 2
-        Write-Host "[OK] llama-server detenido. VRAM liberada." -ForegroundColor Green
+    # Cleanup: save slots + stop llama-server (solo si usamos llama-server)
+    if ($useBackend -eq "llama-server") {
+        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+        Save-LlamaSlots -CachePath $slotCachePath
+        $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
+        if ($llamaProcs) {
+            Write-Host "[cleanup] Deteniendo llama-server ($($llamaProcs.Count) proceso(s))..." -ForegroundColor Yellow
+            $llamaProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Write-Host "[OK] llama-server detenido. VRAM liberada." -ForegroundColor Green
+        }
     }
     # Cleanup: stop Whisper server
     if ($whisperProcess -and -not $whisperProcess.HasExited) {
