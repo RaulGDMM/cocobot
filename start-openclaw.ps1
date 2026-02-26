@@ -1,7 +1,7 @@
 # OpenClaw Startup Script
 # ---- CONFIGURACION ----
 # Backend de modelo: "lm-studio" o "llama-server"
-$useBackend = "lm-studio"   # Cambiar a "llama-server" para volver al backend anterior
+$useBackend = "llama-server"
 # -----------------------
 
 Write-Host "========================================" -ForegroundColor Cyan
@@ -255,40 +255,49 @@ if ($useBackend -eq "lm-studio") {
     }
 }
 else {
-    # --- Backend: llama-server Router (desactivado por defecto) ---
-    Write-Host "[2/4] Comprobando llama-server Router..." -ForegroundColor Yellow
-    $llamaServerExe = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
-    $modelsDir       = Join-Path $PSScriptRoot "models"
-    $modelsPreset    = Join-Path $PSScriptRoot "models.ini"
-    $llamaPort       = 8086
+    # --- Backend: llama-server (Qwen 3.5 27B Q4_K_M) ---
+    Write-Host "[2/4] Comprobando llama-server (Qwen 3.5 27B)..." -ForegroundColor Yellow
+    $llamaServerExe  = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
+    $modelFile       = Join-Path $PSScriptRoot "models\qwen35-27b\Qwen3.5-27B-Q4_K_M.gguf"
+    $mmProjFile      = Join-Path $PSScriptRoot "models\qwen35-27b\mmproj-BF16.gguf"
+    $llamaPort       = 30000
 
     if (-not (Test-Path $llamaServerExe)) {
         Write-Host "[!] No se encuentra llama-server.exe" -ForegroundColor Red
         Write-Host "    Ruta: $llamaServerExe" -ForegroundColor Yellow
+    }
+    elseif (-not (Test-Path $modelFile)) {
+        Write-Host "[!] No se encuentra el modelo GGUF" -ForegroundColor Red
+        Write-Host "    Ruta: $modelFile" -ForegroundColor Yellow
     }
     else {
         $llamaRunning = $false
         try { $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; $llamaRunning = $true } catch {}
 
         if ($llamaRunning) {
-            Write-Host "[OK] llama-server Router ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
+            Write-Host "[OK] llama-server ya esta corriendo en puerto $llamaPort" -ForegroundColor Green
         }
         else {
-            Write-Host "[X] llama-server no esta corriendo. Iniciando Router..." -ForegroundColor Red
+            Write-Host "[X] llama-server no esta corriendo. Iniciando..." -ForegroundColor Red
+            Write-Host "  Modelo: Qwen3.5-27B-Q4_K_M (16 GB, vision)" -ForegroundColor Gray
+            Write-Host "  Contexto: 138240 tokens (unified KV f16, 4 slots)" -ForegroundColor Gray
+            Write-Host "  Flash attention: on, KV cache: f16" -ForegroundColor Gray
             $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
             if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
+            $chatTemplateFile = Join-Path $PSScriptRoot "models\qwen35-27b\chat-template.jinja"
             $llamaArgs = @(
-                "--models-dir",     $modelsDir,
-                "--models-preset",  $modelsPreset,
-                "--models-max",     "1",
-                "--models-autoload",
-                "--jinja",
-                "--host",           "0.0.0.0",
-                "--port",           $llamaPort,
-                "--parallel",       "4",
-                "--repeat-penalty", "1.1",
-                "--repeat-last-n",  "256",
-                "--slot-save-path", $slotCachePath
+                "--model",               $modelFile,
+                "--mmproj",              $mmProjFile,
+                "--chat-template-file",  $chatTemplateFile,
+                "--ctx-size",            "138240",
+                "--parallel",            "4",
+                "--n-gpu-layers",        "99",
+                "--flash-attn",          "on",
+                "--host",                "0.0.0.0",
+                "--port",                $llamaPort,
+                "--kv-unified",
+                "--cont-batching",
+                "--slot-save-path",      $slotCachePath
             )
             Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
             Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
@@ -306,7 +315,7 @@ else {
                 Write-Host "  Cargando modelo... ($waited/$maxWait segundos)" -ForegroundColor Gray
             }
             if ($llamaReady) {
-                Write-Host "[OK] llama-server Router listo (puerto $llamaPort)" -ForegroundColor Green
+                Write-Host "[OK] llama-server listo (puerto $llamaPort)" -ForegroundColor Green
                 Invoke-LlamaWarmup -Port $llamaPort
                 Restore-LlamaSlots -CachePath $slotCachePath
             }
@@ -345,27 +354,16 @@ else {
 }
 
 Write-Host ""
-
-# 4. Arrancar OpenClaw Gateway
-Write-Host "[4/4] Iniciando OpenClaw Gateway..." -ForegroundColor Yellow
-Write-Host "  Canal: Telegram (bot Cocobot)" -ForegroundColor Gray
-Write-Host "  Modelo: Qwen 3.5 27B (LM Studio, vision + reasoning)" -ForegroundColor Gray
-Write-Host "  Modo: VERBOSE + TOOL LOGGING" -ForegroundColor Gray
-Write-Host "  Presiona Ctrl+C para detener" -ForegroundColor Gray
-Write-Host ""
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "  llama-server + Whisper listos" -ForegroundColor Green
+Write-Host "  El gateway se lanzara desde WSL" -ForegroundColor Gray
+Write-Host "  Presiona Ctrl+C para detener todo" -ForegroundColor Gray
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
-Set-Location "C:\Users\Ra?l\AppData\Roaming\npm\node_modules\openclaw"
-# Only enable openclaw-related debug namespaces (DEBUG=* floods with babel/express/etc noise)
-$env:DEBUG = "openclaw:*"
-$env:OPENCLAW_LOG_LEVEL = "verbose"
-$env:OPENCLAW_TOOL_LOGGING = "true"
-$env:TZ = "Europe/Madrid"
-$env:NODE_ENV = "production"
-
+# Mantener la ventana abierta esperando Ctrl+C para cleanup
 try {
-    npx openclaw gateway --verbose
+    while ($true) { Start-Sleep -Seconds 60 }
 }
 finally {
     Write-Host ""
