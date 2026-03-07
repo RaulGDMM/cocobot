@@ -10,6 +10,9 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Backend: $useBackend" -ForegroundColor Gray
 Write-Host ""
 
+$brokerPort = 8791
+$brokerProcess = $null
+
 # Keep linked workspace synced with the latest main sandbox
 try {
     $syncScript = Join-Path $PSScriptRoot "sync-agent-sandbox-link.ps1"
@@ -20,156 +23,7 @@ try {
     Write-Host "[sync-link] Aviso: no se pudo sincronizar agent_sandbox_linked ($($_.Exception.Message))" -ForegroundColor Yellow
 }
 
-# --- Helper functions for KV cache slot persistence ---
-
-function Get-LlamaChildInfo {
-    # Returns @{ Port = ...; Alias = ...; PID = ... } or $null
-    # Prefer real model workers (alias present and not draft) over router/no-alias entries.
-    $procs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
-    $fallback = $null
-    foreach ($proc in $procs) {
-        if ($proc.CommandLine -match '--host\s+\S+.*--port\s+(\d+)') {
-            $port = [int]$Matches[1]
-            $alias = $null
-            if ($proc.CommandLine -match '--alias\s+(\S+)') { $alias = $Matches[1] }
-            $candidate = @{ Port = $port; Alias = $alias; PID = $proc.ProcessId }
-            if ($alias -and $alias -notmatch 'draft') {
-                return $candidate
-            }
-            if (-not $fallback) { $fallback = $candidate }
-        }
-    }
-    return $fallback
-}
-
-function Get-ActiveModelAliasFromApi {
-    param([int]$Port)
-    if (-not $Port) { return $null }
-    try {
-        $models = Invoke-RestMethod -Uri "http://localhost:${Port}/v1/models" -Method Get -TimeoutSec 5
-        $modelId = ($models.data | Where-Object { $_.id -ne "default" -and $_.id -notmatch "draft" } | Select-Object -First 1).id
-        if (-not $modelId) {
-            $modelId = ($models.data | Where-Object { $_.id -ne "default" } | Select-Object -First 1).id
-        }
-        if (-not $modelId) { return $null }
-        # sanitize for slot filename use
-        return ($modelId -replace '[^A-Za-z0-9._-]', '_')
-    } catch {
-        return $null
-    }
-}
-
-function Get-LlamaChildPort {
-    $info = Get-LlamaChildInfo
-    if ($info) { return $info.Port }
-    return $null
-}
-
-function Save-LlamaSlots {
-    param([string]$CachePath)
-    $child = Get-LlamaChildInfo
-    if (-not $child -or -not $child.Port) {
-        Write-Host "[cleanup] No se encontro el servidor hijo, no se pueden guardar slots" -ForegroundColor Yellow
-        return
-    }
-    $alias = $child.Alias
-    if (-not $alias -or $alias -match 'draft') {
-        $aliasFromApi = Get-ActiveModelAliasFromApi -Port $child.Port
-        if ($aliasFromApi) {
-            $alias = $aliasFromApi
-            Write-Host "[cleanup] Alias de proceso no util; usando alias desde API: $alias" -ForegroundColor Gray
-        } else {
-            Write-Host "[cleanup] Modelo draft o sin alias, omitiendo save" -ForegroundColor Yellow
-            return
-        }
-    }
-    Write-Host "[cleanup] Guardando KV cache de slots a disco ($alias)..." -ForegroundColor Yellow
-    try {
-        $slots = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots" -Method Get -TimeoutSec 5
-        $saved = 0
-        foreach ($slot in $slots) {
-            # Determine processed token count from slot state
-            $decoded = 0
-            if ($slot.n_decoded) { $decoded = [int]$slot.n_decoded }
-            elseif ($slot.next_token) { $decoded = [int]$slot.next_token[0].n_decoded }
-            $prompted = 0
-            if ($slot.n_prompt_tokens_processed) { $prompted = [int]$slot.n_prompt_tokens_processed }
-            $total = [math]::Max($decoded, $prompted)
-            Write-Host "  Slot $($slot.id): decoded=$decoded prompted=$prompted" -ForegroundColor Gray
-            # Save slots with real conversation data (>200 tokens covers system prompt + at least 1 message)
-            # Skip warmup slot which only has ~10 tokens
-            if ($total -gt 200) {
-                try {
-                    $fname = "slot_${alias}_$($slot.id)"
-                    $body = @{ id_slot = $slot.id; filename = $fname } | ConvertTo-Json
-                    $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/$($slot.id)?action=save" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-                    $sizeMB = [math]::Round($resp.n_read / 1MB, 1)
-                    $saved++
-                    Write-Host "  Slot $($slot.id) guardado ($sizeMB MB, $fname)" -ForegroundColor Gray
-                } catch {
-                    Write-Host "  Slot $($slot.id) fallo: $($_.Exception.Message)" -ForegroundColor Yellow
-                }
-            }
-        }
-        Write-Host "[OK] $saved slot(s) guardados en $CachePath" -ForegroundColor Green
-    } catch {
-        Write-Host "[!] Error guardando slots: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-}
-
-function Restore-LlamaSlots {
-    param([string]$CachePath)
-    # Detect current model alias to only restore matching slot files
-    $child = $null
-    for ($i = 0; $i -lt 20; $i++) {
-        $child = Get-LlamaChildInfo
-        if ($child) { break }
-        if ($i % 3 -eq 0 -and $i -gt 0) { Write-Host "  Esperando proceso hijo... ($($i * 3)s)" -ForegroundColor Gray }
-        Start-Sleep -Seconds 3
-    }
-    if (-not $child -or -not $child.Port) {
-        Write-Host "  No se encontro el servidor hijo, restauracion omitida" -ForegroundColor Yellow
-        return
-    }
-    $alias = $child.Alias
-    if (-not $alias -or $alias -match 'draft') {
-        $aliasFromApi = Get-ActiveModelAliasFromApi -Port $child.Port
-        if ($aliasFromApi) {
-            $alias = $aliasFromApi
-            Write-Host "  Alias de proceso no util; usando alias desde API: $alias" -ForegroundColor Gray
-        } else {
-            Write-Host "  Modelo draft o sin alias, restauracion omitida" -ForegroundColor Yellow
-            return
-        }
-    }
-    $slotFiles = Get-ChildItem -Path $CachePath -Filter "slot_${alias}_*" -ErrorAction SilentlyContinue |
-                 Where-Object { $_.Length -gt 0 }
-    if (-not $slotFiles -or $slotFiles.Count -eq 0) {
-        Write-Host "  No hay slots guardados para $alias" -ForegroundColor Gray
-        return
-    }
-    Write-Host "  Restaurando $($slotFiles.Count) slot(s) para $alias..." -ForegroundColor Gray
-    Write-Host "  Servidor hijo detectado (puerto $($child.Port))" -ForegroundColor Gray
-    # Wait for child to be responding
-    for ($i = 0; $i -lt 10; $i++) {
-        try { $null = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/health" -Method Get -TimeoutSec 3 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
-    }
-    $restored = 0
-    foreach ($file in $slotFiles) {
-        # Filename format: slot_{alias}_{id} — extract ID after last underscore
-        $slotId = [int]($file.Name -replace "slot_${alias}_", '')
-        try {
-            $body = @{ id_slot = $slotId; filename = $file.Name } | ConvertTo-Json
-            $resp = Invoke-RestMethod -Uri "http://localhost:$($child.Port)/slots/${slotId}?action=restore" -Method POST -Body $body -ContentType "application/json" -TimeoutSec 120
-            $ms = [math]::Round($resp.timings.restore_ms, 0)
-            $restored++
-            Write-Host "  Slot $slotId restaurado ($($resp.n_restored) tokens en ${ms}ms)" -ForegroundColor Gray
-        } catch {
-            Write-Host "  Slot $slotId fallo: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
-    Write-Host "[OK] $restored/$($slotFiles.Count) slot(s) restaurados desde disco ($alias)" -ForegroundColor Green
-}
+# --- Helper: warm-up ---
 
 function Invoke-LlamaWarmup {
     param([int]$Port = 8086)
@@ -258,7 +112,7 @@ else {
     # --- Backend: llama-server (Qwen 3.5 27B Q4_K_M) ---
     Write-Host "[2/4] Comprobando llama-server (Qwen 3.5 27B)..." -ForegroundColor Yellow
     $llamaServerExe  = Join-Path $PSScriptRoot "llama-cpp\llama-server.exe"
-    $modelFile       = Join-Path $PSScriptRoot "models\qwen35-27b\Qwen3.5-27B-Q4_K_M.gguf"
+    $modelFile       = Join-Path $PSScriptRoot "models\qwen35-27b\Qwen3.5-27B-UD-Q4_K_XL.gguf"
     $mmProjFile      = Join-Path $PSScriptRoot "models\qwen35-27b\mmproj-BF16.gguf"
     $llamaPort       = 30000
 
@@ -279,25 +133,29 @@ else {
         }
         else {
             Write-Host "[X] llama-server no esta corriendo. Iniciando..." -ForegroundColor Red
-            Write-Host "  Modelo: Qwen3.5-27B-Q4_K_M (16 GB, vision)" -ForegroundColor Gray
-            Write-Host "  Contexto: 138240 tokens (unified KV f16, 4 slots)" -ForegroundColor Gray
-            Write-Host "  Flash attention: on, KV cache: f16" -ForegroundColor Gray
-            $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-            if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
+            Write-Host "  Modelo: Qwen3.5-27B-UD-Q4_K_XL (17.6 GB, vision, Unsloth Dynamic 2.0)" -ForegroundColor Gray
+            Write-Host "  llama.cpp: b8213 (CUDA 13.1)" -ForegroundColor Gray
+            Write-Host "  Contexto: 131072 tokens (unified KV f16, 1 slot)" -ForegroundColor Gray
+            Write-Host "  Flash attention: on, KV cache: f16, ctx-checkpoints: 32, no-mmap" -ForegroundColor Gray
             $chatTemplateFile = Join-Path $PSScriptRoot "models\qwen35-27b\chat-template.jinja"
+            $llamaLogFile = Join-Path $PSScriptRoot "llama-server.log"
             $llamaArgs = @(
                 "--model",               $modelFile,
                 "--mmproj",              $mmProjFile,
                 "--chat-template-file",  $chatTemplateFile,
-                "--ctx-size",            "138240",
-                "--parallel",            "4",
+                "--ctx-size",            "131072",
+                "--parallel",            "1",
                 "--n-gpu-layers",        "99",
                 "--flash-attn",          "on",
+                "--batch-size",          "2048",
+                "--ubatch-size",         "2048",
+                "--no-mmap",
                 "--host",                "0.0.0.0",
                 "--port",                $llamaPort,
                 "--kv-unified",
                 "--cont-batching",
-                "--slot-save-path",      $slotCachePath
+                "--ctx-checkpoints",     "32",
+                "--log-file",            $llamaLogFile
             )
             Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
             Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
@@ -316,8 +174,8 @@ else {
             }
             if ($llamaReady) {
                 Write-Host "[OK] llama-server listo (puerto $llamaPort)" -ForegroundColor Green
+                Write-Host "  Log: $llamaLogFile" -ForegroundColor Gray
                 Invoke-LlamaWarmup -Port $llamaPort
-                Restore-LlamaSlots -CachePath $slotCachePath
             }
             else {
                 Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
@@ -354,8 +212,133 @@ else {
 }
 
 Write-Host ""
+
+# 4. Arrancar broker local para ComfyUI (batch + swap de GPU)
+Write-Host "[4/4] Iniciando broker local de ComfyUI..." -ForegroundColor Yellow
+$brokerScript = Join-Path $PSScriptRoot "comfyui-broker.py"
+$brokerWindowScript = Join-Path $PSScriptRoot "start-comfyui-broker-window.ps1"
+$brokerPython = "C:\ComfyUI\.venv\Scripts\python.exe"
+$brokerLogFile = Join-Path $PSScriptRoot "comfyui-broker.log"
+$brokerModelPathsConfig = Join-Path $PSScriptRoot "comfyui-extra-model-paths.yaml"
+
+if (Test-Path $brokerScript) {
+    $brokerRunning = $false
+    try {
+        $null = Invoke-RestMethod -Uri "http://localhost:${brokerPort}/health" -Method Get -TimeoutSec 2 -ErrorAction Stop
+        $brokerRunning = $true
+    } catch {}
+
+    if ($brokerRunning) {
+        Write-Host "[OK] Broker de ComfyUI ya esta corriendo (puerto $brokerPort)" -ForegroundColor Green
+    }
+    else {
+        # Kill any stale processes on the broker port before starting a new one
+        $stalePids = netstat -ano | Select-String ":$brokerPort\s+.*LISTENING" | ForEach-Object {
+            if ($_ -match '\s+(\d+)\s*$') { [int]$Matches[1] }
+        } | Sort-Object -Unique
+        foreach ($spid in $stalePids) {
+            if ($spid -ne 0) {
+                Write-Host "  Matando proceso stale PID $spid en puerto $brokerPort" -ForegroundColor Yellow
+                try { Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+        if ($stalePids.Count -gt 0) { Start-Sleep -Milliseconds 500 }
+
+        if (-not (Test-Path $brokerPython)) {
+            Write-Host "[!] No se encuentra el Python de ComfyUI" -ForegroundColor Red
+            Write-Host "    Ruta: $brokerPython" -ForegroundColor Yellow
+            Write-Host "    El broker no se iniciara automaticamente" -ForegroundColor Yellow
+        }
+        elseif (-not (Test-Path $brokerWindowScript)) {
+            Write-Host "[!] No se encuentra el lanzador visual del broker" -ForegroundColor Red
+            Write-Host "    Ruta: $brokerWindowScript" -ForegroundColor Yellow
+            Write-Host "    El broker no se iniciara automaticamente" -ForegroundColor Yellow
+        }
+        else {
+        $env:OPENCLAW_BROKER_PORT = [string]$brokerPort
+        $env:OPENCLAW_BROKER_HOST = "0.0.0.0"
+        $env:OPENCLAW_BATCH_WAIT_SECONDS = "5"
+        $env:OPENCLAW_BATCH_MAX = "8"
+        $env:OPENCLAW_DEFAULT_GENERATION_TIMEOUT = "900"
+        $env:OPENCLAW_KEEP_COMFY_RUNNING = "0"
+        $env:OPENCLAW_COMFYUI_ROOT = "C:\ComfyUI"
+        $env:OPENCLAW_COMFYUI_USER_DIR = "C:\ComfyUI\user"
+        $env:OPENCLAW_COMFYUI_INPUT_DIR = "C:\ComfyUI\input"
+        $env:OPENCLAW_COMFYUI_OUTPUT_DIR = "C:\ComfyUI\output"
+        $env:OPENCLAW_COMFYUI_PYTHON = "C:\ComfyUI\.venv\Scripts\python.exe"
+        $env:OPENCLAW_COMFYUI_APP_DIR = "E:\Programs\ComfyUI\resources\ComfyUI"
+        if (Test-Path $brokerModelPathsConfig) { $env:OPENCLAW_COMFYUI_EXTRA_MODEL_PATHS_CONFIG = $brokerModelPathsConfig }
+        $env:OPENCLAW_COMFYUI_HOST = "127.0.0.1"
+        $env:OPENCLAW_COMFYUI_PORT = "8000"
+        $env:OPENCLAW_USE_BACKEND = $useBackend
+
+        if ($useBackend -eq "llama-server") {
+            if ($llamaServerExe) { $env:OPENCLAW_LLAMA_SERVER_EXE = $llamaServerExe }
+            if ($modelFile) { $env:OPENCLAW_LLAMA_MODEL = $modelFile }
+            if ($mmProjFile) { $env:OPENCLAW_LLAMA_MMPROJ = $mmProjFile }
+            if ($chatTemplateFile) { $env:OPENCLAW_LLAMA_CHAT_TEMPLATE = $chatTemplateFile }
+            if ($llamaLogFile) { $env:OPENCLAW_LLAMA_LOG_FILE = $llamaLogFile }
+            $env:OPENCLAW_LLAMA_PORT = [string]$llamaPort
+            $env:OPENCLAW_LLAMA_CTX_SIZE = "131072"
+            $env:OPENCLAW_LLAMA_PARALLEL = "1"
+            $env:OPENCLAW_LLAMA_N_GPU_LAYERS = "99"
+            $env:OPENCLAW_LLAMA_BATCH_SIZE = "2048"
+            $env:OPENCLAW_LLAMA_UBATCH_SIZE = "2048"
+            $env:OPENCLAW_LLAMA_CTX_CHECKPOINTS = "32"
+        }
+
+        $brokerLauncher = Join-Path $PSHOME "powershell.exe"
+        if (-not (Test-Path $brokerLauncher)) {
+            $brokerLauncher = "powershell.exe"
+        }
+
+        $brokerArgs = @(
+            "-NoLogo",
+            "-ExecutionPolicy", "Bypass",
+            "-File", $brokerWindowScript,
+            "-PythonExe", $brokerPython,
+            "-BrokerScript", $brokerScript,
+            "-Port", "$brokerPort",
+            "-LogFile", $brokerLogFile
+        )
+        $brokerProcess = Start-Process $brokerLauncher -ArgumentList $brokerArgs -WindowStyle Normal -PassThru
+        Write-Host "  Broker lanzado en ventana separada (PID: $($brokerProcess.Id))..." -ForegroundColor Gray
+        $maxWait = 30
+        $waited = 0
+        $brokerReady = $false
+        while ($waited -lt $maxWait) {
+            Start-Sleep -Seconds 1
+            $waited += 1
+            try {
+                $null = Invoke-RestMethod -Uri "http://localhost:${brokerPort}/health" -Method Get -TimeoutSec 10 -ErrorAction Stop
+                $brokerReady = $true
+                break
+            } catch {}
+        }
+
+        if ($brokerReady) {
+            Write-Host "[OK] Broker de ComfyUI listo (puerto $brokerPort)" -ForegroundColor Green
+            Write-Host "  API: POST http://localhost:$brokerPort/v1/generate" -ForegroundColor Gray
+            Write-Host "  Descarga: GET  http://localhost:$brokerPort/v1/file?type=output&filename=..." -ForegroundColor Gray
+            Write-Host "  Consola: ventana separada 'OpenClaw ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
+            Write-Host "  Log: $brokerLogFile" -ForegroundColor Gray
+        }
+        else {
+            Write-Host "[!] El broker no respondio a tiempo; revisa comfyui-broker.py" -ForegroundColor Yellow
+            Write-Host "    Consola: ventana separada del broker" -ForegroundColor Yellow
+            Write-Host "    Log: $brokerLogFile" -ForegroundColor Yellow
+        }
+        }
+    }
+}
+else {
+    Write-Host "[!] comfyui-broker.py no encontrado en $PSScriptRoot" -ForegroundColor Yellow
+    Write-Host "    La generacion local por ComfyUI no estara automatizada" -ForegroundColor Yellow
+}
+
+Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  llama-server + Whisper listos" -ForegroundColor Green
+Write-Host "  llama-server + Whisper + broker listos" -ForegroundColor Green
 Write-Host "  El gateway se lanzara desde WSL" -ForegroundColor Gray
 Write-Host "  Presiona Ctrl+C para detener todo" -ForegroundColor Gray
 Write-Host "========================================" -ForegroundColor Cyan
@@ -367,17 +350,13 @@ try {
 }
 finally {
     Write-Host ""
-    # Cleanup: save slots + stop llama-server (solo si usamos llama-server)
-    if ($useBackend -eq "llama-server") {
-        $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
-        Save-LlamaSlots -CachePath $slotCachePath
-        $llamaProcs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
-        if ($llamaProcs) {
-            Write-Host "[cleanup] Deteniendo llama-server ($($llamaProcs.Count) proceso(s))..." -ForegroundColor Yellow
-            $llamaProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-            Write-Host "[OK] llama-server detenido. VRAM liberada." -ForegroundColor Green
-        }
+    # NOTE: llama-server se deja corriendo intencionalmente para no perder la VRAM entre reinicios.
+    # Para detenerlo manualmente: Stop-Process -Name llama-server -Force
+    Write-Host "[cleanup] llama-server sigue corriendo (puerto $llamaPort). Para detenerlo: Stop-Process -Name llama-server -Force" -ForegroundColor Gray
+    if ($brokerProcess -and -not $brokerProcess.HasExited) {
+        Write-Host "[cleanup] Deteniendo broker ComfyUI (PID: $($brokerProcess.Id))..." -ForegroundColor Yellow
+        Stop-Process -Id $brokerProcess.Id -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Broker ComfyUI detenido." -ForegroundColor Green
     }
     # Cleanup: stop Whisper server
     if ($whisperProcess -and -not $whisperProcess.HasExited) {

@@ -1,0 +1,13 @@
+$body = '{"model":"qwen3-coder-next","messages":[{"role":"system","content":"' + ("Eres un asistente util. " * 100) + '"},{"role":"user","content":"Hola"}]}'
+Write-Host "Request 1..."
+$res1 = Invoke-RestMethod -Uri "http://localhost:8086/v1/chat/completions" -Method Post -Body $body -ContentType "application/json"
+Write-Host "Prompt tokens: $($res1.usage.prompt_tokens) Cache: $($res1.timings.cache_n)"
+Write-Host "Request 2..."
+$res2 = Invoke-RestMethod -Uri "http://localhost:8086/v1/chat/completions" -Method Post -Body $body -ContentType "application/json"
+Write-Host "Prompt tokens: $($res2.usage.prompt_tokens) Cache: $($res2.timings.cache_n)"
+Write-Host "Request 3..."
+$res3 = Invoke-RestMethod -Uri "http://localhost:8086/v1/chat/completions" -Method Post -Body $body -ContentType "application/json"
+Write-Host "Prompt tokens: $($res3.usage.prompt_tokens) Cache: $($res3.timings.cache_n)"
+Write-Host "Request 4..."
+$res4 = Invoke-RestMethod -Uri "http://localhost:8086/v1/chat/completions" -Method Post -Body $body -ContentType "application/json"
+Write-Host "Prompt tokens: $($res4.usage.prompt_tokens) Cache: $($res4.timings.cache_n)"

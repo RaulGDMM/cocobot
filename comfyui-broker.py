@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+"""Lightweight ComfyUI broker for GPU swap and batched image jobs.
+
+The broker exposes a small HTTP API on Windows so OpenClaw-side tools can:
+1. Queue one or more ComfyUI API prompt graphs.
+2. Batch multiple requests over a short window.
+3. Stop llama-server, start ComfyUI, execute prompts, then restore llama-server.
+
+Request format:
+  POST /v1/generate
+  {
+    "workflow": { ... ComfyUI API prompt graph ... }
+  }
+
+  Or:
+  {
+    "workflow_path": "E:/path/to/workflow_api.json"
+  }
+
+Optional fields:
+  "copies": 4,
+  "timeout_seconds": 900,
+  "batch_wait_seconds": 5,
+  "client_id": "custom-client-id",
+  "replacements": {"__PROMPT__": "...", "cat.png": "real_input.png"}
+
+The broker intentionally stays generic: it accepts ready-to-run ComfyUI API JSON.
+Later skill wrappers can export API workflows and replace placeholders before calling it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import mimetypes
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib import error as urlerror
+from urllib import parse as urlparse
+from urllib import request as urlrequest
+
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+_log_lock = threading.Lock()
+_log_file_handle = None  # type: Any
+
+
+def _raw_log(message: str) -> None:
+    """Thread-safe log to stderr + file using raw writes (no logging module)."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] [comfy-broker] {message}\n"
+    with _log_lock:
+        try:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        fh = _log_file_handle
+        if fh is not None:
+            try:
+                fh.write(line)
+                fh.flush()
+            except Exception:
+                pass
+
+
+def setup_logging(log_file: Path | None = None) -> None:
+    """Open the persistent log file handle."""
+    global _log_file_handle
+    if log_file:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            _log_file_handle = open(str(log_file), "a", encoding="utf-8")
+        except OSError as exc:
+            _raw_log(f"Could not open log file {log_file}: {exc}")
+
+
+def env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def request_json(method: str, url: str, payload: Any | None = None, timeout: float = 10.0) -> Any:
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urlrequest.Request(url, data=data, headers=headers, method=method)
+    with urlrequest.urlopen(req, timeout=timeout) as response:
+        raw = response.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def url_ok(url: str, timeout: float = 3.0) -> bool:
+    try:
+        request_json("GET", url, timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def read_json_file(path: str | Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Workflow JSON must be an object")
+    return data
+
+
+def replace_placeholders(value: Any, replacements: dict[str, Any]) -> Any:
+    if isinstance(value, dict):
+        return {key: replace_placeholders(item, replacements) for key, item in value.items()}
+    if isinstance(value, list):
+        return [replace_placeholders(item, replacements) for item in value]
+    if isinstance(value, str) and value in replacements:
+        return replacements[value]
+    return value
+
+
+def detect_comfy_app_dir(root_dir: Path, user_dir: Path) -> Path | None:
+    candidates: list[Path] = []
+
+    for name in ("comfyui_8000.log", "comfyui.log", "comfyui_8000.prev.log", "comfyui_8000.prev2.log"):
+        log_path = user_dir / name
+        if not log_path.exists():
+            continue
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        match = re.search(r"\*\* ComfyUI Path: (.+)", content)
+        if match:
+            candidates.append(Path(match.group(1).strip()))
+
+    candidates.extend(
+        [
+            root_dir,
+            root_dir / "resources" / "ComfyUI",
+            Path("E:/Programs/ComfyUI/resources/ComfyUI"),
+        ]
+    )
+
+    for candidate in candidates:
+        if candidate and (candidate / "main.py").exists():
+            return candidate
+    return None
+
+
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """Prevent multiple processes from binding the same port on Windows."""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+@dataclass(slots=True)
+class BrokerConfig:
+    broker_host: str
+    broker_port: int
+    batch_wait_seconds: float
+    batch_max: int
+    default_timeout_seconds: int
+    comfy_host: str
+    comfy_port: int
+    comfy_root_dir: Path
+    comfy_user_dir: Path
+    comfy_input_dir: Path
+    comfy_output_dir: Path
+    comfy_python: Path
+    comfy_app_dir: Path | None
+    comfy_extra_model_paths_config: Path | None
+    keep_comfy_running: bool
+    use_backend: str
+    llama_port: int
+    llama_server_exe: Path | None
+    llama_model: Path | None
+    llama_mmproj: Path | None
+    llama_chat_template: Path | None
+    llama_log_file: Path | None
+    broker_log_file: Path | None
+    llama_ctx_size: int
+    llama_parallel: int
+    llama_n_gpu_layers: int
+    llama_batch_size: int
+    llama_ubatch_size: int
+    llama_ctx_checkpoints: int
+
+    @classmethod
+    def from_env(cls, broker_port_override: int | None = None) -> "BrokerConfig":
+        comfy_root_dir = Path(os.environ.get("OPENCLAW_COMFYUI_ROOT", "C:/ComfyUI"))
+        comfy_user_dir = Path(os.environ.get("OPENCLAW_COMFYUI_USER_DIR", str(comfy_root_dir / "user")))
+        comfy_input_dir = Path(os.environ.get("OPENCLAW_COMFYUI_INPUT_DIR", str(comfy_root_dir / "input")))
+        comfy_output_dir = Path(os.environ.get("OPENCLAW_COMFYUI_OUTPUT_DIR", str(comfy_root_dir / "output")))
+        comfy_python = Path(os.environ.get("OPENCLAW_COMFYUI_PYTHON", str(comfy_root_dir / ".venv" / "Scripts" / "python.exe")))
+
+        comfy_app_dir_env = os.environ.get("OPENCLAW_COMFYUI_APP_DIR")
+        comfy_app_dir = Path(comfy_app_dir_env) if comfy_app_dir_env else detect_comfy_app_dir(comfy_root_dir, comfy_user_dir)
+        comfy_extra_model_paths = os.environ.get("OPENCLAW_COMFYUI_EXTRA_MODEL_PATHS_CONFIG")
+
+        def optional_path(name: str) -> Path | None:
+            value = os.environ.get(name)
+            return Path(value) if value else None
+
+        return cls(
+            broker_host=os.environ.get("OPENCLAW_BROKER_HOST", "127.0.0.1"),
+            broker_port=broker_port_override or env_int("OPENCLAW_BROKER_PORT", 8791),
+            batch_wait_seconds=env_float("OPENCLAW_BATCH_WAIT_SECONDS", 5.0),
+            batch_max=env_int("OPENCLAW_BATCH_MAX", 8),
+            default_timeout_seconds=env_int("OPENCLAW_DEFAULT_GENERATION_TIMEOUT", 900),
+            comfy_host=os.environ.get("OPENCLAW_COMFYUI_HOST", "127.0.0.1"),
+            comfy_port=env_int("OPENCLAW_COMFYUI_PORT", 8000),
+            comfy_root_dir=comfy_root_dir,
+            comfy_user_dir=comfy_user_dir,
+            comfy_input_dir=comfy_input_dir,
+            comfy_output_dir=comfy_output_dir,
+            comfy_python=comfy_python,
+            comfy_app_dir=comfy_app_dir,
+            comfy_extra_model_paths_config=Path(comfy_extra_model_paths) if comfy_extra_model_paths else None,
+            keep_comfy_running=env_bool("OPENCLAW_KEEP_COMFY_RUNNING", False),
+            use_backend=os.environ.get("OPENCLAW_USE_BACKEND", "llama-server"),
+            llama_port=env_int("OPENCLAW_LLAMA_PORT", 30000),
+            llama_server_exe=optional_path("OPENCLAW_LLAMA_SERVER_EXE"),
+            llama_model=optional_path("OPENCLAW_LLAMA_MODEL"),
+            llama_mmproj=optional_path("OPENCLAW_LLAMA_MMPROJ"),
+            llama_chat_template=optional_path("OPENCLAW_LLAMA_CHAT_TEMPLATE"),
+            llama_log_file=optional_path("OPENCLAW_LLAMA_LOG_FILE"),
+            broker_log_file=optional_path("OPENCLAW_BROKER_LOG_FILE"),
+            llama_ctx_size=env_int("OPENCLAW_LLAMA_CTX_SIZE", 131072),
+            llama_parallel=env_int("OPENCLAW_LLAMA_PARALLEL", 1),
+            llama_n_gpu_layers=env_int("OPENCLAW_LLAMA_N_GPU_LAYERS", 99),
+            llama_batch_size=env_int("OPENCLAW_LLAMA_BATCH_SIZE", 2048),
+            llama_ubatch_size=env_int("OPENCLAW_LLAMA_UBATCH_SIZE", 2048),
+            llama_ctx_checkpoints=env_int("OPENCLAW_LLAMA_CTX_CHECKPOINTS", 32),
+        )
+
+    @property
+    def comfy_base_url(self) -> str:
+        return f"http://{self.comfy_host}:{self.comfy_port}"
+
+    @property
+    def llama_base_url(self) -> str:
+        return f"http://127.0.0.1:{self.llama_port}"
+
+
+@dataclass(slots=True)
+class Job:
+    workflow: dict[str, Any]
+    timeout_seconds: int
+    created_at: float = field(default_factory=time.time)
+    job_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    event: threading.Event = field(default_factory=threading.Event)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+class BrokerState:
+    def __init__(self, config: BrokerConfig) -> None:
+        self.config = config
+        self.queue: list[Job] = []
+        self.queue_cond = threading.Condition()
+        self.swap_lock = threading.Lock()
+        self.worker = threading.Thread(target=self._worker_loop, name="comfy-broker-worker", daemon=True)
+        self.started_at = time.time()
+        self.last_batch_started_at = 0.0
+        self.last_batch_size = 0
+        self.last_error = ""
+        self.total_jobs_processed = 0
+        self.total_batches_processed = 0
+        self.comfy_process: subprocess.Popen[str] | None = None
+        self.comfy_started_by_broker = False
+        self.worker.start()
+
+    def _log(self, message: str) -> None:
+        _raw_log(message)
+
+    def status(self) -> dict[str, Any]:
+        with self.queue_cond:
+            queue_size = len(self.queue)
+        return {
+            "status": "ok",
+            "uptime_seconds": round(time.time() - self.started_at, 1),
+            "queue_size": queue_size,
+            "worker_alive": self.worker.is_alive(),
+            "batch_wait_seconds": self.config.batch_wait_seconds,
+            "batch_max": self.config.batch_max,
+            "last_batch_size": self.last_batch_size,
+            "total_jobs_processed": self.total_jobs_processed,
+            "total_batches_processed": self.total_batches_processed,
+            "last_error": self.last_error,
+            "comfy_running": self.comfy_is_ready(),
+            "llama_running": self.llama_is_ready(),
+            "comfy_app_dir": str(self.config.comfy_app_dir) if self.config.comfy_app_dir else None,
+        }
+
+    def enqueue(self, job: Job) -> None:
+        with self.queue_cond:
+            self.queue.append(job)
+            self.queue_cond.notify()
+
+    def comfy_is_ready(self) -> bool:
+        return url_ok(f"{self.config.comfy_base_url}/queue", timeout=2.0)
+
+    def llama_is_ready(self) -> bool:
+        return url_ok(f"{self.config.llama_base_url}/health", timeout=2.0)
+
+    def _worker_loop(self) -> None:
+        self._log("Worker thread started")
+        while True:
+            batch = self._collect_batch()
+            if not batch:
+                continue
+            try:
+                self._process_batch(batch)
+            except Exception as exc:  # pragma: no cover - defensive top-level guard
+                self._log(f"Worker exception: {exc}")
+                self._log(traceback.format_exc())
+                self.last_error = str(exc)
+                for job in batch:
+                    job.error = str(exc)
+                    job.event.set()
+
+    def _collect_batch(self) -> list[Job]:
+        with self.queue_cond:
+            while not self.queue:
+                self.queue_cond.wait()
+
+            deadline = time.time() + self.config.batch_wait_seconds
+            while len(self.queue) < self.config.batch_max:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                self.queue_cond.wait(timeout=remaining)
+                if not self.queue:
+                    continue
+
+            batch = self.queue[: self.config.batch_max]
+            del self.queue[: len(batch)]
+            return batch
+
+    def _process_batch(self, batch: list[Job]) -> None:
+        self.last_batch_started_at = time.time()
+        self.last_batch_size = len(batch)
+        self.total_batches_processed += 1
+        restore_error: str | None = None
+
+        with self.swap_lock:
+            llama_was_running = self.llama_is_ready()
+            self._log(f"Starting batch of {len(batch)} job(s); llama_running={llama_was_running}")
+            if llama_was_running:
+                self._log("Stopping llama-server to free VRAM")
+                self._stop_llama_server()
+
+            started_comfy = self._ensure_comfy_running()
+
+            try:
+                for job in batch:
+                    try:
+                        self._log(f"Running job {job.job_id}")
+                        job.result = self._run_job(job)
+                        self.total_jobs_processed += 1
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                        job.error = str(exc)
+            finally:
+                if started_comfy and not self.config.keep_comfy_running:
+                    self._log("Stopping ComfyUI after batch")
+                    self._stop_comfy()
+                if llama_was_running:
+                    try:
+                        self._log("Restarting llama-server")
+                        self._start_llama_server()
+                        self._log("Warming up llama-server")
+                        self._warmup_llama_server()
+                        self._log("llama-server restored and ready")
+                    except Exception as exc:
+                        restore_error = f"Failed to restore llama-server: {exc}"
+                        self.last_error = restore_error
+                        self._log(restore_error)
+
+        if restore_error:
+            for job in batch:
+                if not job.error:
+                    job.error = restore_error
+
+        for job in batch:
+            job.event.set()
+
+        self._log(f"Finished batch of {len(batch)} job(s)")
+
+    def _ensure_comfy_running(self) -> bool:
+        if self.comfy_is_ready():
+            self.comfy_started_by_broker = False
+            self._log("ComfyUI already running")
+            return False
+
+        if not self.config.comfy_app_dir:
+            raise RuntimeError("Could not detect ComfyUI app directory; set OPENCLAW_COMFYUI_APP_DIR")
+        if not self.config.comfy_python.exists():
+            raise RuntimeError(f"ComfyUI python not found: {self.config.comfy_python}")
+
+        args = [
+            str(self.config.comfy_python),
+            str(self.config.comfy_app_dir / "main.py"),
+            "--listen",
+            self.config.comfy_host,
+            "--port",
+            str(self.config.comfy_port),
+            "--output-directory",
+            str(self.config.comfy_output_dir),
+            "--input-directory",
+            str(self.config.comfy_input_dir),
+            "--user-directory",
+            str(self.config.comfy_user_dir),
+            "--disable-auto-launch",
+        ]
+
+        if self.config.comfy_extra_model_paths_config and self.config.comfy_extra_model_paths_config.exists():
+            args.extend([
+                "--extra-model-paths-config",
+                str(self.config.comfy_extra_model_paths_config),
+            ])
+
+        self.comfy_process = subprocess.Popen(
+            args,
+            cwd=str(self.config.comfy_app_dir),
+            creationflags=CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self.comfy_started_by_broker = True
+        self._log(f"Started ComfyUI process (pid={self.comfy_process.pid})")
+
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if self.comfy_is_ready():
+                self._log("ComfyUI is ready")
+                return True
+            if self.comfy_process.poll() is not None:
+                raise RuntimeError("ComfyUI exited during startup")
+            time.sleep(1)
+
+        raise RuntimeError("Timed out waiting for ComfyUI to become ready")
+
+    def _stop_comfy(self) -> None:
+        if self.comfy_process and self.comfy_process.poll() is None:
+            self._log(f"Stopping ComfyUI process (pid={self.comfy_process.pid})")
+            self.comfy_process.terminate()
+            try:
+                self.comfy_process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self._log("ComfyUI did not exit after terminate; killing it")
+                self.comfy_process.kill()
+                self.comfy_process.wait(timeout=5)
+        self.comfy_process = None
+        self.comfy_started_by_broker = False
+
+    def _stop_llama_server(self) -> None:
+        subprocess.run(
+            ["taskkill", "/IM", "llama-server.exe", "/T", "/F"],
+            capture_output=True,
+            text=True,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if not self.llama_is_ready():
+                self._log("llama-server stopped")
+                return
+            time.sleep(1)
+        raise RuntimeError("Timed out stopping llama-server")
+
+    def _start_llama_server(self) -> None:
+        if self.config.use_backend != "llama-server":
+            return
+        if not self.config.llama_server_exe or not self.config.llama_server_exe.exists():
+            raise RuntimeError("llama-server executable not configured")
+        if not self.config.llama_model or not self.config.llama_model.exists():
+            raise RuntimeError("llama model path not configured")
+
+        args = [
+            str(self.config.llama_server_exe),
+            "--model",
+            str(self.config.llama_model),
+        ]
+
+        if self.config.llama_mmproj and self.config.llama_mmproj.exists():
+            args.extend(["--mmproj", str(self.config.llama_mmproj)])
+        if self.config.llama_chat_template and self.config.llama_chat_template.exists():
+            args.extend(["--chat-template-file", str(self.config.llama_chat_template)])
+
+        args.extend(
+            [
+                "--ctx-size",
+                str(self.config.llama_ctx_size),
+                "--parallel",
+                str(self.config.llama_parallel),
+                "--n-gpu-layers",
+                str(self.config.llama_n_gpu_layers),
+                "--flash-attn",
+                "on",
+                "--batch-size",
+                str(self.config.llama_batch_size),
+                "--ubatch-size",
+                str(self.config.llama_ubatch_size),
+                "--no-mmap",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(self.config.llama_port),
+                "--kv-unified",
+                "--cont-batching",
+                "--ctx-checkpoints",
+                str(self.config.llama_ctx_checkpoints),
+            ]
+        )
+
+        if self.config.llama_log_file:
+            args.extend(["--log-file", str(self.config.llama_log_file)])
+
+        process = subprocess.Popen(
+            args,
+            cwd=str(self.config.llama_server_exe.parent),
+            creationflags=CREATE_NEW_CONSOLE,
+        )
+        self._log(f"Started llama-server process (pid={process.pid})")
+
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            if self.llama_is_ready():
+                self._log("llama-server health endpoint is ready")
+                return
+            time.sleep(3)
+        raise RuntimeError("Timed out waiting for llama-server to become ready")
+
+    def _warmup_llama_server(self) -> None:
+        try:
+            models = request_json("GET", f"{self.config.llama_base_url}/v1/models", timeout=10)
+            data = models.get("data", [])
+            model_id = None
+            for entry in data:
+                entry_id = entry.get("id")
+                if entry_id and entry_id != "default" and "draft" not in entry_id:
+                    model_id = entry_id
+                    break
+            if not model_id and data:
+                model_id = data[0].get("id")
+            if not model_id:
+                return
+            body = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "temperature": 0,
+                "stream": False,
+            }
+            request_json("POST", f"{self.config.llama_base_url}/v1/chat/completions", payload=body, timeout=300)
+            self._log(f"llama-server warmup completed with model {model_id}")
+        except Exception:
+            return
+
+    def _run_job(self, job: Job) -> dict[str, Any]:
+        client_id = f"openclaw-broker-{uuid.uuid4()}"
+        response = request_json(
+            "POST",
+            f"{self.config.comfy_base_url}/prompt",
+            payload={"prompt": job.workflow, "client_id": client_id},
+            timeout=30,
+        )
+        prompt_id = response.get("prompt_id")
+        if not prompt_id:
+            raise RuntimeError(f"ComfyUI did not return prompt_id: {response}")
+        self._log(f"Submitted prompt {prompt_id} for job {job.job_id}")
+
+        deadline = time.time() + job.timeout_seconds
+        last_seen = None
+        while time.time() < deadline:
+            history = request_json("GET", f"{self.config.comfy_base_url}/history/{prompt_id}", timeout=15)
+            if history:
+                record = history.get(prompt_id)
+                if record is None and len(history) == 1:
+                    record = next(iter(history.values()))
+                if record:
+                    last_seen = record
+                    status = record.get("status", {})
+                    status_text = status.get("status_str")
+                    if status_text == "error":
+                        messages = status.get("messages") or []
+                        raise RuntimeError(f"ComfyUI prompt failed: {messages}")
+                    outputs = self._extract_outputs(record)
+                    if outputs:
+                        self._wait_for_output_files(outputs)
+                        self._log(f"Prompt {prompt_id} finished with {len(outputs)} output file(s)")
+                        return {
+                            "job_id": job.job_id,
+                            "prompt_id": prompt_id,
+                            "outputs": outputs,
+                            "status": status,
+                        }
+            time.sleep(1)
+
+        raise RuntimeError(f"Timed out waiting for prompt {prompt_id}; last_seen={last_seen}")
+
+    def _wait_for_output_files(self, outputs: list[dict[str, Any]], timeout: float = 15.0) -> None:
+        """Wait until all output files exist on disk (guards against flush race)."""
+        deadline = time.time() + timeout
+        for out in outputs:
+            path = Path(out.get("path", ""))
+            if not path.name:
+                continue
+            while time.time() < deadline:
+                if path.exists() and path.stat().st_size > 0:
+                    break
+                time.sleep(0.5)
+            else:
+                self._log(f"Warning: output file not found after {timeout}s: {path}")
+
+    def _extract_outputs(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        outputs_root = record.get("outputs", {})
+        results: list[dict[str, Any]] = []
+        for node_id, node_output in outputs_root.items():
+            images = node_output.get("images", []) if isinstance(node_output, dict) else []
+            for image in images:
+                filename = image.get("filename")
+                if not filename:
+                    continue
+                subfolder = image.get("subfolder", "")
+                image_type = image.get("type", "output")
+                base_dir = self.config.comfy_output_dir if image_type == "output" else self.config.comfy_input_dir
+                path = base_dir / subfolder / filename if subfolder else base_dir / filename
+                results.append(
+                    {
+                        "node_id": node_id,
+                        "filename": filename,
+                        "subfolder": subfolder,
+                        "type": image_type,
+                        "path": str(path),
+                    }
+                )
+        return results
+
+
+class BrokerHandler(BaseHTTPRequestHandler):
+    state: BrokerState
+
+    def do_GET(self) -> None:
+        parsed = urlparse.urlparse(self.path)
+        if parsed.path == "/health":
+            self._send_json(200, self.state.status())
+            return
+        if parsed.path == "/v1/file":
+            self.state._log(f"GET /v1/file query={parsed.query}")
+            self._handle_file(parsed.query)
+            return
+        self.send_error(404, "Not Found")
+
+    def do_POST(self) -> None:
+        self.state._log(f"POST {self.path} from {self.client_address}")
+        if self.path == "/v1/generate":
+            self._handle_generate()
+            return
+        self.send_error(404, "Not Found")
+
+    def _handle_generate(self) -> None:
+        try:
+            payload = self._read_json_body()
+            jobs = self._build_jobs(payload)
+        except Exception as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        for job in jobs:
+            self.state.enqueue(job)
+
+        for job in jobs:
+            job.event.wait(timeout=job.timeout_seconds + 60)
+
+        errors = [job.error for job in jobs if job.error]
+        if errors:
+            self._send_json(
+                500,
+                {
+                    "status": "error",
+                    "errors": errors,
+                    "results": [job.result for job in jobs if job.result],
+                },
+            )
+            return
+
+        self._send_json(
+            200,
+            {
+                "status": "ok",
+                "count": len(jobs),
+                "results": [job.result for job in jobs if job.result],
+            },
+        )
+
+    def _handle_file(self, query: str) -> None:
+        params = urlparse.parse_qs(query, keep_blank_values=True)
+        filename = (params.get("filename") or [""])[0]
+        subfolder = (params.get("subfolder") or [""])[0]
+        image_type = (params.get("type") or ["output"])[0]
+
+        if not filename:
+            self.send_error(400, "Missing filename")
+            return
+
+        try:
+            target_path = self._resolve_file_path(filename=filename, subfolder=subfolder, image_type=image_type)
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+
+        if not target_path.exists() or not target_path.is_file():
+            self.send_error(404, "File not found")
+            return
+
+        body = target_path.read_bytes()
+        media_type, _ = mimetypes.guess_type(target_path.name)
+        self.send_response(200)
+        self.send_header("Content-Type", media_type or "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition", f'inline; filename="{target_path.name}"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _resolve_file_path(self, filename: str, subfolder: str, image_type: str) -> Path:
+        if image_type not in {"output", "input"}:
+            raise ValueError("type must be 'output' or 'input'")
+
+        if Path(filename).name != filename:
+            raise ValueError("filename must not include directories")
+
+        base_dir = self.state.config.comfy_output_dir if image_type == "output" else self.state.config.comfy_input_dir
+        candidate = (base_dir / subfolder / filename) if subfolder else (base_dir / filename)
+        resolved = candidate.resolve()
+        base_resolved = base_dir.resolve()
+
+        try:
+            resolved.relative_to(base_resolved)
+        except ValueError as exc:
+            raise ValueError("requested file is outside allowed directory") from exc
+
+        return resolved
+
+    def _build_jobs(self, payload: dict[str, Any]) -> list[Job]:
+        workflow = payload.get("workflow")
+        workflow_path = payload.get("workflow_path")
+        replacements = payload.get("replacements") or {}
+        copies = int(payload.get("copies", 1))
+        timeout_seconds = int(payload.get("timeout_seconds", self.state.config.default_timeout_seconds))
+
+        if copies < 1:
+            raise ValueError("copies must be >= 1")
+        if workflow is None and not workflow_path:
+            raise ValueError("Provide workflow or workflow_path")
+        if workflow is not None and not isinstance(workflow, dict):
+            raise ValueError("workflow must be an object")
+        if workflow_path and workflow is None:
+            workflow = read_json_file(workflow_path)
+
+        jobs: list[Job] = []
+        for _ in range(copies):
+            graph = copy.deepcopy(workflow)
+            if replacements:
+                graph = replace_placeholders(graph, replacements)
+            jobs.append(Job(workflow=graph, timeout_seconds=timeout_seconds))
+        return jobs
+
+    def _read_json_body(self) -> dict[str, Any]:
+        content_length = int(self.headers.get("Content-Length", 0))
+        if content_length <= 0:
+            raise ValueError("Missing JSON body")
+        raw = self.rfile.read(content_length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        _raw_log(f"HTTP {format % args}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OpenClaw ComfyUI broker")
+    parser.add_argument("--port", type=int, default=None, help="Broker port override")
+    args = parser.parse_args()
+
+    config = BrokerConfig.from_env(broker_port_override=args.port)
+    setup_logging(config.broker_log_file)
+    state = BrokerState(config)
+    BrokerHandler.state = state
+
+    server = ExclusiveHTTPServer((config.broker_host, config.broker_port), BrokerHandler)
+    _raw_log(f"Listening on http://{config.broker_host}:{config.broker_port}")
+    _raw_log(f"ComfyUI port: {config.comfy_port} | batch_wait={config.batch_wait_seconds}s | batch_max={config.batch_max}")
+    _raw_log(f"Comfy app dir: {config.comfy_app_dir}")
+    _raw_log(f"Broker log file: {config.broker_log_file or 'disabled'}")
+    _raw_log(f"llama_server_exe: {config.llama_server_exe}")
+    _raw_log(f"llama_model: {config.llama_model}")
+    _raw_log(f"use_backend: {config.use_backend} | llama_port: {config.llama_port}")
+    _raw_log("Press Ctrl+C to stop")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        state._stop_comfy()
+
+
+if __name__ == "__main__":
+    main()

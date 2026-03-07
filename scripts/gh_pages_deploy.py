@@ -26,7 +26,7 @@ from datetime import datetime
 
 
 REPO = os.environ.get("GH_PAGES_REPO", "RaulGDMM/cocobot-pages")
-TOKEN = os.environ.get("GH_PAGES_TOKEN", "")
+TOKEN = os.environ.get("GH_PAGES_TOKEN", "") or os.environ.get("GH_PAGES_TKN", "")
 BRANCH = "main"
 # Derive Pages URL dynamically from repo name
 _owner, _repo_name = REPO.split("/", 1)

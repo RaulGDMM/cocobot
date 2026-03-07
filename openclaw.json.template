@@ -38,6 +38,7 @@
       }
     ],
     "defaults": {
+      "thinkingDefault": "high",
       "maxConcurrent": 4,
       "subagents": {
         "maxConcurrent": 8
@@ -67,6 +68,8 @@
             "FAL_KEY": "TU_FAL_KEY_AQUI",
             "OPENCLAW_GATEWAY": "ws://host.docker.internal:18789",
             "OPENCLAW_TOKEN": "TU_GATEWAY_TOKEN_AQUI",
+            "OPENCLAW_COMFYUI_LOCAL_BROKER_URL": "http://host.docker.internal:8791",
+            "OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS": "900",
             "NOTIFY_TO": "+TU_NUMERO_AQUI",
             "GH_PAGES_TOKEN": "TU_GITHUB_TOKEN_AQUI",
             "GH_PAGES_REPO": "TuUsuario/tu-repo",
@@ -143,7 +146,8 @@
           "exec",
           "write",
           "read",
-          "image"
+          "image",
+          "comfyui-local"
         ],
         "deny": [
           "cron"
@@ -156,6 +160,12 @@
       "nodeManager": "npm"
     },
     "entries": {
+      "comfyui-local": {
+        "env": {
+          "OPENCLAW_COMFYUI_LOCAL_BROKER_URL": "http://host.docker.internal:8791",
+          "OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS": "900"
+        }
+      },
       "nano-banana-pro": {
         "apiKey": "TU_GEMINI_API_KEY_AQUI"
       },

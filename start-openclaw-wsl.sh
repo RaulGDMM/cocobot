@@ -28,47 +28,17 @@ print_header() {
 }
 
 sync_link() {
-  # Link agent_sandbox_linked to the most recent main sandbox
-  # Priority: WSL sandboxes first, then Windows sandboxes as fallback
+  # Keep the Windows-managed agent_sandbox_linked junction intact.
+  # The desktop PowerShell launcher already refreshes it using sync-agent-sandbox-link.ps1.
+  # Replacing it here with a Linux symlink breaks Windows Explorer visibility.
   local link_path="${SCRIPT_DIR}/agent_sandbox_linked"
-  local wsl_sandboxes="/root/.openclaw/sandboxes"
-  local win_sandboxes="/mnt/c/Users/Raúl/.openclaw/sandboxes"
-  local target=""
 
-  # Find most recent agent-main-* sandbox (WSL first, then Windows)
-  for sandboxes_dir in "${wsl_sandboxes}" "${win_sandboxes}"; do
-    if [[ -d "${sandboxes_dir}" ]]; then
-      target="$(find "${sandboxes_dir}" -maxdepth 1 -type d -name 'agent-main-*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
-      if [[ -n "${target}" ]]; then
-        break
-      fi
-    fi
-  done
-
-  if [[ -z "${target}" ]]; then
-    echo "[sync-link] No se encontro sandbox main para enlazar"
+  if [[ -e "${link_path}" || -L "${link_path}" ]]; then
+    echo "[sync-link] Conservando agent_sandbox_linked gestionado desde Windows"
     return
   fi
 
-  # Check if already pointing to the right target
-  if [[ -L "${link_path}" ]]; then
-    local current; current="$(readlink -f "${link_path}" 2>/dev/null)"
-    local resolved; resolved="$(readlink -f "${target}" 2>/dev/null)"
-    if [[ "${current}" == "${resolved}" ]]; then
-      echo "[sync-link] agent_sandbox_linked ya apunta al sandbox actual"
-      echo "[sync-link] -> ${target}"
-      return
-    fi
-    rm -f "${link_path}"
-  elif [[ -e "${link_path}" ]]; then
-    local backup="${link_path}_backup_$(date +%Y%m%d-%H%M%S)"
-    mv "${link_path}" "${backup}"
-    echo "[sync-link] Carpeta existente movida a: ${backup}"
-  fi
-
-  ln -s "${target}" "${link_path}"
-  echo "[sync-link] Symlink actualizado"
-  echo "[sync-link] ${link_path} -> ${target}"
+  echo "[sync-link] Aviso: agent_sandbox_linked no existe aun; el launcher de Windows debe recrearlo"
 }
 
 normalize_session_paths() {
@@ -223,14 +193,12 @@ sync_workspace_all() {
     echo "[exec-approvals] Sincronizado"
   fi
 
-  # 8) Cron jobs
-  if [[ -f "${win_base}/cron/jobs.json" ]]; then
-    mkdir -p "${wsl_base}/cron"
-    cp -f "${win_base}/cron/jobs.json" "${wsl_base}/cron/"
-    cp -f "${win_base}/cron/jobs.json.bak" "${wsl_base}/cron/" 2>/dev/null
-    [[ -d "${win_base}/cron/runs" ]] && cp -rf "${win_base}/cron/runs" "${wsl_base}/cron/"
-    echo "[cron] Sincronizados cron jobs"
-  fi
+  # 8) Cron jobs — WSL is the sole source of truth (gateway writes here).
+  #    No sync from Windows; the gateway manages /root/.openclaw/cron/ directly.
+  mkdir -p "${wsl_base}/cron"
+  local job_count
+  job_count="$(python3 -c "import json,sys;print(len(json.load(open('${wsl_base}/cron/jobs.json')).get('jobs',[])))" 2>/dev/null || echo 0)"
+  echo "[cron] WSL store: ${job_count} jobs (no sync desde Windows)"
 }
 
 wait_for_docker() {
@@ -392,6 +360,153 @@ else:
 PY
 }
 
+patch_cron_no_catchup_on_start() {
+  # Prevent cron from auto-running missed jobs on gateway startup.
+  # Scheduled runs at their normal time are kept intact.
+  python3 - <<'PY'
+from pathlib import Path
+import glob
+
+old = 'await runMissedJobs(state, { skipJobIds: startupInterruptedJobIds });'
+new = 'if (process.env.OPENCLAW_CRON_RUN_MISSED_ON_START == "1") await runMissedJobs(state, { skipJobIds: startupInterruptedJobIds });'
+
+patched = 0
+already = 0
+for file_path in sorted(glob.glob('/usr/lib/node_modules/openclaw/dist/gateway-cli-*.js')):
+    path = Path(file_path)
+    text = path.read_text(encoding='utf-8')
+    if new in text:
+        already += 1
+        continue
+    if old in text:
+        path.write_text(text.replace(old, new, 1), encoding='utf-8')
+        patched += 1
+
+print(f"[cron] catch-up startup patch: patched={patched} already={already}")
+PY
+}
+
+ensure_pages_token_alias() {
+  # Keep compatibility with tools/scripts expecting GH_PAGES_TOKEN
+  local config="/root/.openclaw/openclaw.json"
+  python3 - "${config}" <<'PY'
+import json, sys
+config_path = sys.argv[1]
+with open(config_path, 'r', encoding='utf-8') as f:
+  cfg = json.load(f)
+env = cfg.setdefault('agents', {}).setdefault('defaults', {}).setdefault('sandbox', {}).setdefault('docker', {}).setdefault('env', {})
+changed = False
+if ('GH_PAGES_TOKEN' not in env) and ('GH_PAGES_TKN' in env):
+  env['GH_PAGES_TOKEN'] = env['GH_PAGES_TKN']
+  changed = True
+if changed:
+  with open(config_path, 'w', encoding='utf-8') as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+  print("[config] GH_PAGES_TOKEN alias creado desde GH_PAGES_TKN")
+else:
+  print("[config] GH_PAGES_TOKEN alias ya OK")
+PY
+}
+
+ensure_standard_api_env_aliases() {
+  # Keep compatibility with older scripts/skills that still expect *_KEY / *_TOKEN names.
+  local config="/root/.openclaw/openclaw.json"
+  python3 - "${config}" <<'PY'
+import json, sys
+
+config_path = sys.argv[1]
+with open(config_path, 'r', encoding='utf-8') as f:
+  cfg = json.load(f)
+
+docker = cfg.setdefault('agents', {}).setdefault('defaults', {}).setdefault('sandbox', {}).setdefault('docker', {})
+agent_defaults = cfg.setdefault('agents', {}).setdefault('defaults', {})
+env = docker.setdefault('env', {})
+skills = cfg.setdefault('skills', {}).setdefault('entries', {})
+allow = cfg.setdefault('tools', {}).setdefault('sandbox', {}).setdefault('tools', {}).setdefault('allow', [])
+
+changed = []
+
+if agent_defaults.get('thinkingDefault') != 'high':
+  agent_defaults['thinkingDefault'] = 'high'
+  changed.append('agents.defaults.thinkingDefault=high')
+
+def alias_from_env(target, source):
+  if target not in env and source in env and env[source]:
+    env[target] = env[source]
+    changed.append(f"{target}<-{source}")
+
+def alias_from_skill_env(skill_id, target):
+  skill_entry = skills.get(skill_id) or {}
+  skill_env = skill_entry.get('env') or {}
+  value = skill_env.get(target) or skill_entry.get('apiKey')
+  if target not in env and value:
+    env[target] = value
+    changed.append(f"{target}<-skills.{skill_id}")
+
+alias_from_env('OPENCLAW_TOKEN', 'OPENCLAW_TKN')
+alias_from_env('GH_TOKEN', 'GH_TKN')
+alias_from_env('HA_TOKEN', 'HA_TKN')
+alias_from_env('GEMINI_API_KEY', 'GEMINI_CRED')
+alias_from_env('GOOGLE_PLACES_API_KEY', 'GOOGLE_PLACES_CRED')
+alias_from_skill_env('nano-banana-pro', 'GEMINI_API_KEY')
+alias_from_skill_env('goplaces', 'GOOGLE_PLACES_API_KEY')
+
+if 'OPENCLAW_COMFYUI_LOCAL_BROKER_URL' not in env:
+  env['OPENCLAW_COMFYUI_LOCAL_BROKER_URL'] = 'http://host.docker.internal:8791'
+  changed.append('env.OPENCLAW_COMFYUI_LOCAL_BROKER_URL')
+
+if 'OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS' not in env:
+  env['OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS'] = '900'
+  changed.append('env.OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS')
+
+setup_command = docker.get('setupCommand', '')
+if 'google-genai' not in setup_command:
+  if 'Pillow fpdf2' in setup_command:
+    docker['setupCommand'] = setup_command.replace('Pillow fpdf2', 'Pillow google-genai fpdf2', 1)
+  elif 'Pillow static-ffmpeg' in setup_command:
+    docker['setupCommand'] = setup_command.replace('Pillow static-ffmpeg', 'Pillow google-genai static-ffmpeg', 1)
+  else:
+    docker['setupCommand'] = setup_command + ' && pip install -q google-genai'
+  changed.append('setupCommand:+google-genai')
+
+skill_entry = skills.setdefault('nano-banana-pro', {})
+skill_env = skill_entry.setdefault('env', {})
+if 'GEMINI_API_KEY' not in skill_env and env.get('GEMINI_API_KEY'):
+  skill_env['GEMINI_API_KEY'] = env['GEMINI_API_KEY']
+  changed.append('skills.nano-banana-pro.env.GEMINI_API_KEY')
+if 'apiKey' not in skill_entry and env.get('GEMINI_API_KEY'):
+  skill_entry['apiKey'] = env['GEMINI_API_KEY']
+  changed.append('skills.nano-banana-pro.apiKey')
+
+local_skill = skills.setdefault('comfyui-local', {})
+local_skill_env = local_skill.setdefault('env', {})
+if 'OPENCLAW_COMFYUI_LOCAL_BROKER_URL' not in local_skill_env and env.get('OPENCLAW_COMFYUI_LOCAL_BROKER_URL'):
+  local_skill_env['OPENCLAW_COMFYUI_LOCAL_BROKER_URL'] = env['OPENCLAW_COMFYUI_LOCAL_BROKER_URL']
+  changed.append('skills.comfyui-local.env.OPENCLAW_COMFYUI_LOCAL_BROKER_URL')
+if 'OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS' not in local_skill_env and env.get('OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS'):
+  local_skill_env['OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS'] = env['OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS']
+  changed.append('skills.comfyui-local.env.OPENCLAW_COMFYUI_LOCAL_TIMEOUT_SECONDS')
+
+if 'comfyui-local' not in allow:
+  allow.append('comfyui-local')
+  changed.append('tools.sandbox.tools.allow:+comfyui-local')
+
+if 'comfyui-local' in allow and 'nano-banana-pro' in allow:
+  comfy_index = allow.index('comfyui-local')
+  nano_index = allow.index('nano-banana-pro')
+  if comfy_index > nano_index:
+    allow.insert(nano_index, allow.pop(comfy_index))
+    changed.append('tools.sandbox.tools.allow:prefer-comfyui-local')
+
+if changed:
+  with open(config_path, 'w', encoding='utf-8') as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+  print('[config] aliases/skills/image deps reparados: ' + ', '.join(changed))
+else:
+  print('[config] aliases/skills/image deps ya OK')
+PY
+}
+
 ensure_browser_nosandbox() {
   # Chrome running as root on WSL needs --no-sandbox for CDP to work
   local config="/root/.openclaw/openclaw.json"
@@ -429,6 +544,7 @@ start_gateway() {
   export OPENCLAW_TOOL_LOGGING="true"
   export TZ="Europe/Madrid"
   export NODE_ENV="production"
+  export OPENAI_API_KEY="local"  # Dummy key for local whisper-server (host.docker.internal:8787)
 
   if [[ "${OPENCLAW_SKIP_GATEWAY:-0}" == "1" ]]; then
     echo "[dry-run] OPENCLAW_SKIP_GATEWAY=1, no se arranca gateway"
@@ -470,6 +586,9 @@ case "${USE_BACKEND}" in
 esac
 
 patch_openclaw_backend
+patch_cron_no_catchup_on_start
+ensure_pages_token_alias
+ensure_standard_api_env_aliases
 ensure_browser_nosandbox
 start_whisper
 start_gateway
