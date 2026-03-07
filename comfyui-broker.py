@@ -960,7 +960,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
         return resolved
 
     def _handle_upload(self) -> None:
-        """Accept a binary image upload → save to ComfyUI input dir, return filename."""
+        """Accept a binary file upload (image or audio) → save to ComfyUI input dir, return filename."""
         content_length = int(self.headers.get("Content-Length", 0))
         if content_length <= 0:
             self._send_json(400, {"error": "Empty body"})
@@ -977,6 +977,18 @@ class BrokerHandler(BaseHTTPRequestHandler):
             ext = ".jpg"
         elif "webp" in ct:
             ext = ".webp"
+        elif "audio/wav" in ct or "audio/x-wav" in ct:
+            ext = ".wav"
+        elif "audio/mpeg" in ct:
+            ext = ".mp3"
+        elif "audio/ogg" in ct:
+            ext = ".ogg"
+        elif "audio/flac" in ct:
+            ext = ".flac"
+        elif "audio/mp4" in ct or "audio/m4a" in ct:
+            ext = ".m4a"
+        elif "audio/aac" in ct:
+            ext = ".aac"
 
         filename = f"openclaw-upload-{uuid.uuid4().hex[:12]}{ext}"
         target = self.state.config.comfy_input_dir / filename
