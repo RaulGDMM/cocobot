@@ -14,10 +14,14 @@ USE_BACKEND="${USE_BACKEND:-${1:-llama-server}}"
 # This script only checks that it is running before starting the gateway.
 LLAMA_PORT=30000
 LLAMA_HOST="host.docker.internal"  # Windows host from WSL
+WHISPER_HOST="host.docker.internal"
+POWERSHELL_EXE="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WHISPER_PID=""
 GATEWAY_PID=""
+WHISPER_MODE=""
+WIN_WHISPER_PID=""
 
 print_header() {
   echo "========================================"
@@ -284,9 +288,46 @@ stop_llama_server() {
   true
 }
 
+windows_whisper_runtime_ready() {
+  /mnt/c/Windows/System32/cmd.exe /c py -3.12 -c "import faster_whisper" >/dev/null 2>&1
+}
+
+whisper_health_ready() {
+  curl -fsS --max-time 2 "http://localhost:8787/health" >/dev/null 2>&1 || \
+  curl -fsS --max-time 2 "http://${WHISPER_HOST}:8787/health" >/dev/null 2>&1
+}
+
+wsl_whisper_runtime_ready() {
+  if python3 -c "import faster_whisper" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  return 1
+}
+
+ensure_whisper_python_deps() {
+  if wsl_whisper_runtime_ready; then
+    return 0
+  fi
+
+  echo "[whisper] Instalando dependencia faltante: faster-whisper..."
+  python3 -m pip install --user --upgrade faster-whisper >/tmp/openclaw-whisper-install.log 2>&1 || {
+    echo "[!] No se pudo instalar faster-whisper"
+    echo "    Revisa: /tmp/openclaw-whisper-install.log"
+    return 1
+  }
+
+  python3 -c "import faster_whisper" >/dev/null 2>&1 || {
+    echo "[!] faster-whisper sigue sin estar disponible tras la instalación"
+    echo "    Revisa: /tmp/openclaw-whisper-install.log"
+    return 1
+  }
+}
+
 start_whisper() {
   echo "[3/4] Iniciando servidor Whisper local..."
   local whisper_script="${SCRIPT_DIR}/whisper-server.py"
+  local win_whisper_script=""
   if [[ ! -f "${whisper_script}" ]]; then
     echo "[!] whisper-server.py no encontrado en ${SCRIPT_DIR}"
     echo "    Transcripcion de voz no disponible"
@@ -294,20 +335,44 @@ start_whisper() {
     return
   fi
 
-  if curl -fsS --max-time 2 http://localhost:8787/health >/dev/null 2>&1; then
+  if whisper_health_ready; then
     echo "[OK] Servidor Whisper ya esta corriendo"
     echo
     return
   fi
 
-  nohup python3 "${whisper_script}" --model medium >/tmp/openclaw-whisper.log 2>&1 &
-  WHISPER_PID="$!"
-  sleep 2
-  if curl -fsS --max-time 2 http://localhost:8787/health >/dev/null 2>&1; then
-    echo "[OK] Servidor Whisper iniciado (PID: ${WHISPER_PID})"
+  if wsl_whisper_runtime_ready; then
+    nohup python3 "${whisper_script}" --model medium >/tmp/openclaw-whisper.log 2>&1 &
+    WHISPER_PID="$!"
+    WHISPER_MODE="wsl"
+  elif windows_whisper_runtime_ready; then
+    win_whisper_script="$(wslpath -w "${whisper_script}")"
+    WIN_WHISPER_PID="$("${POWERSHELL_EXE}" -NoProfile -Command "\$p = Start-Process py -ArgumentList @('-3.12','${win_whisper_script}','--model','medium') -WindowStyle Hidden -PassThru; \$p.Id" | tr -d '\r')"
+    WHISPER_MODE="windows"
+  elif ensure_whisper_python_deps; then
+    nohup python3 "${whisper_script}" --model medium >/tmp/openclaw-whisper.log 2>&1 &
+    WHISPER_PID="$!"
+    WHISPER_MODE="wsl"
   else
-    echo "[!] Whisper iniciado pero sin health inmediata (PID: ${WHISPER_PID})"
-    echo "    Revisa: /tmp/openclaw-whisper.log"
+    echo "    Transcripcion de voz no disponible"
+    echo
+    return
+  fi
+
+  sleep 2
+  if whisper_health_ready; then
+    if [[ "${WHISPER_MODE}" == "windows" ]]; then
+      echo "[OK] Servidor Whisper iniciado con Python de Windows (PID: ${WIN_WHISPER_PID})"
+    else
+      echo "[OK] Servidor Whisper iniciado (PID: ${WHISPER_PID})"
+    fi
+  else
+    if [[ "${WHISPER_MODE}" == "windows" ]]; then
+      echo "[!] Whisper lanzado con Python de Windows pero sin health inmediata"
+    else
+      echo "[!] Whisper iniciado pero sin health inmediata (PID: ${WHISPER_PID})"
+      echo "    Revisa: /tmp/openclaw-whisper.log"
+    fi
   fi
   echo
 }
@@ -317,6 +382,11 @@ cleanup() {
     echo "[cleanup] Deteniendo OpenClaw Gateway (PID: ${GATEWAY_PID})..."
     kill -INT "${GATEWAY_PID}" >/dev/null 2>&1 || true
     wait "${GATEWAY_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${WIN_WHISPER_PID}" ]]; then
+    echo "[cleanup] Deteniendo servidor Whisper de Windows (PID: ${WIN_WHISPER_PID})..."
+    "${POWERSHELL_EXE}" -NoProfile -Command "Stop-Process -Id ${WIN_WHISPER_PID} -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
+    echo "[OK] Servidor Whisper de Windows detenido"
   fi
   if [[ -n "${WHISPER_PID}" ]] && kill -0 "${WHISPER_PID}" >/dev/null 2>&1; then
     echo "[cleanup] Deteniendo servidor Whisper (PID: ${WHISPER_PID})..."
@@ -545,6 +615,7 @@ start_gateway() {
   export TZ="Europe/Madrid"
   export NODE_ENV="production"
   export OPENAI_API_KEY="local"  # Dummy key for local whisper-server (host.docker.internal:8787)
+  export OPENAI_BASE_URL="http://${WHISPER_HOST}:8787/v1"  # Route OpenAI audio API to local whisper-server
 
   if [[ "${OPENCLAW_SKIP_GATEWAY:-0}" == "1" ]]; then
     echo "[dry-run] OPENCLAW_SKIP_GATEWAY=1, no se arranca gateway"

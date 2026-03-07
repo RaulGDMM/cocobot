@@ -245,7 +245,7 @@ class BrokerConfig:
             broker_host=os.environ.get("OPENCLAW_BROKER_HOST", "127.0.0.1"),
             broker_port=broker_port_override or env_int("OPENCLAW_BROKER_PORT", 8791),
             batch_wait_seconds=env_float("OPENCLAW_BATCH_WAIT_SECONDS", 5.0),
-            batch_max=env_int("OPENCLAW_BATCH_MAX", 8),
+            batch_max=env_int("OPENCLAW_BATCH_MAX", 20),
             default_timeout_seconds=env_int("OPENCLAW_DEFAULT_GENERATION_TIMEOUT", 900),
             comfy_host=os.environ.get("OPENCLAW_COMFYUI_HOST", "127.0.0.1"),
             comfy_port=env_int("OPENCLAW_COMFYUI_PORT", 8000),
@@ -401,6 +401,7 @@ class BrokerState:
                     except Exception as exc:
                         self.last_error = str(exc)
                         job.error = str(exc)
+                        self._log(f"Job {job.job_id} FAILED: {exc}")
             finally:
                 if started_comfy and not self.config.keep_comfy_running:
                     self._log("Stopping ComfyUI after batch")
@@ -460,13 +461,18 @@ class BrokerState:
                 str(self.config.comfy_extra_model_paths_config),
             ])
 
+        comfy_log_path = self.config.broker_log_file.parent / "comfyui-process.log" if self.config.broker_log_file else None
+        if comfy_log_path:
+            self._comfy_log_fh = open(str(comfy_log_path), "w", encoding="utf-8")
+            self._log(f"ComfyUI stdout/stderr -> {comfy_log_path}")
+        else:
+            self._comfy_log_fh = None
         self.comfy_process = subprocess.Popen(
             args,
             cwd=str(self.config.comfy_app_dir),
             creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
+            stdout=self._comfy_log_fh or subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if self._comfy_log_fh else subprocess.DEVNULL,
         )
         self.comfy_started_by_broker = True
         self._log(f"Started ComfyUI process (pid={self.comfy_process.pid})")
@@ -494,6 +500,12 @@ class BrokerState:
                 self.comfy_process.wait(timeout=5)
         self.comfy_process = None
         self.comfy_started_by_broker = False
+        if getattr(self, "_comfy_log_fh", None):
+            try:
+                self._comfy_log_fh.close()
+            except Exception:
+                pass
+            self._comfy_log_fh = None
 
     def _stop_llama_server(self) -> None:
         subprocess.run(
@@ -617,6 +629,8 @@ class BrokerState:
         deadline = time.time() + job.timeout_seconds
         last_seen = None
         while time.time() < deadline:
+            if self.comfy_process and self.comfy_process.poll() is not None:
+                raise RuntimeError(f"ComfyUI process died (exit code {self.comfy_process.returncode}) while waiting for prompt {prompt_id}")
             history = request_json("GET", f"{self.config.comfy_base_url}/history/{prompt_id}", timeout=15)
             if history:
                 record = history.get(prompt_id)

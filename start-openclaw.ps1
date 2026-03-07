@@ -258,7 +258,7 @@ if (Test-Path $brokerScript) {
         $env:OPENCLAW_BROKER_PORT = [string]$brokerPort
         $env:OPENCLAW_BROKER_HOST = "0.0.0.0"
         $env:OPENCLAW_BATCH_WAIT_SECONDS = "5"
-        $env:OPENCLAW_BATCH_MAX = "8"
+        $env:OPENCLAW_BATCH_MAX = "20"
         $env:OPENCLAW_DEFAULT_GENERATION_TIMEOUT = "900"
         $env:OPENCLAW_KEEP_COMFY_RUNNING = "0"
         $env:OPENCLAW_COMFYUI_ROOT = "C:\ComfyUI"
