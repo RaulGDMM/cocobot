@@ -14,6 +14,7 @@ comfyui_windows_models:
     embeddings: models/embeddings/
     loras: models/loras/
     upscale_models: models/upscale_models/
+    latent_upscale_models: models/latent_upscale_models/
     vae: models/vae/
     vae_approx: models/vae_approx/
     style_models: models/style_models/
