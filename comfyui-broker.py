@@ -36,6 +36,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -54,6 +55,10 @@ from urllib import request as urlrequest
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+# Detect Windows Terminal for tab-aware launches
+_WT_SESSION = os.environ.get("WT_SESSION")
+_WT_EXE = shutil.which("wt.exe") if _WT_SESSION else None
 
 _log_lock = threading.Lock()
 _log_file_handle = None  # type: Any
@@ -186,6 +191,7 @@ def detect_comfy_app_dir(root_dir: Path, user_dir: Path) -> Path | None:
 class ExclusiveHTTPServer(ThreadingHTTPServer):
     """Prevent multiple processes from binding the same port on Windows."""
     allow_reuse_address = False
+    request_queue_size = 64
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -218,12 +224,14 @@ class BrokerConfig:
     llama_chat_template: Path | None
     llama_log_file: Path | None
     broker_log_file: Path | None
+    llama_slot_save_path: Path
     llama_ctx_size: int
     llama_parallel: int
     llama_n_gpu_layers: int
     llama_batch_size: int
     llama_ubatch_size: int
     llama_ctx_checkpoints: int
+    llama_slot_min_tokens: int
 
     @classmethod
     def from_env(cls, broker_port_override: int | None = None) -> "BrokerConfig":
@@ -240,6 +248,9 @@ class BrokerConfig:
         def optional_path(name: str) -> Path | None:
             value = os.environ.get(name)
             return Path(value) if value else None
+
+        script_dir = Path(__file__).resolve().parent
+        slot_save_path = Path(os.environ.get("OPENCLAW_LLAMA_SLOT_SAVE_PATH", str(script_dir / "slot-cache")))
 
         return cls(
             broker_host=os.environ.get("OPENCLAW_BROKER_HOST", "127.0.0.1"),
@@ -265,12 +276,14 @@ class BrokerConfig:
             llama_chat_template=optional_path("OPENCLAW_LLAMA_CHAT_TEMPLATE"),
             llama_log_file=optional_path("OPENCLAW_LLAMA_LOG_FILE"),
             broker_log_file=optional_path("OPENCLAW_BROKER_LOG_FILE"),
+            llama_slot_save_path=slot_save_path,
             llama_ctx_size=env_int("OPENCLAW_LLAMA_CTX_SIZE", 131072),
             llama_parallel=env_int("OPENCLAW_LLAMA_PARALLEL", 1),
             llama_n_gpu_layers=env_int("OPENCLAW_LLAMA_N_GPU_LAYERS", 99),
             llama_batch_size=env_int("OPENCLAW_LLAMA_BATCH_SIZE", 2048),
             llama_ubatch_size=env_int("OPENCLAW_LLAMA_UBATCH_SIZE", 2048),
             llama_ctx_checkpoints=env_int("OPENCLAW_LLAMA_CTX_CHECKPOINTS", 32),
+            llama_slot_min_tokens=env_int("OPENCLAW_LLAMA_SLOT_MIN_TOKENS", 200),
         )
 
     @property
@@ -343,6 +356,128 @@ class BrokerState:
     def llama_is_ready(self) -> bool:
         return url_ok(f"{self.config.llama_base_url}/health", timeout=2.0)
 
+    def _llama_slot_persistence_supported(self) -> bool:
+        mmproj = self.config.llama_mmproj
+        return not (mmproj and mmproj.exists())
+
+    def _llama_slot_alias(self) -> str | None:
+        if not self.config.llama_model:
+            return None
+        alias = re.sub(r"[^A-Za-z0-9._-]+", "-", self.config.llama_model.stem).strip("-._")
+        return alias or None
+
+    def _llama_slot_files(self) -> list[Path]:
+        alias = self._llama_slot_alias()
+        if not alias:
+            return []
+        slot_dir = self.config.llama_slot_save_path
+        if not slot_dir.exists():
+            return []
+        return sorted(path for path in slot_dir.glob(f"slot_{alias}_*") if path.is_file() and path.stat().st_size > 0)
+
+    @staticmethod
+    def _slot_decoded_tokens(slot: dict[str, Any]) -> int:
+        decoded = slot.get("n_decoded")
+        if isinstance(decoded, int):
+            return decoded
+        next_token = slot.get("next_token")
+        if isinstance(next_token, list) and next_token:
+            item = next_token[0]
+            if isinstance(item, dict) and isinstance(item.get("n_decoded"), int):
+                return int(item["n_decoded"])
+        prompted = slot.get("n_prompt_tokens_processed")
+        if isinstance(prompted, int):
+            return prompted
+        return 0
+
+    def _save_llama_slots(self) -> None:
+        if not self._llama_slot_persistence_supported():
+            self._log("Skipping KV slot save: llama.cpp slot save/restore is not supported for multimodal servers")
+            return
+        alias = self._llama_slot_alias()
+        if not alias:
+            self._log("Skipping KV slot save: no llama model alias available")
+            return
+        try:
+            self.config.llama_slot_save_path.mkdir(parents=True, exist_ok=True)
+            slots = request_json("GET", f"{self.config.llama_base_url}/slots", timeout=5)
+        except Exception as exc:
+            self._log(f"Skipping KV slot save: {exc}")
+            return
+
+        if not isinstance(slots, list):
+            self._log(f"Skipping KV slot save: unexpected /slots response: {slots}")
+            return
+
+        saved = 0
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            slot_id = slot.get("id")
+            if not isinstance(slot_id, int):
+                continue
+            decoded = self._slot_decoded_tokens(slot)
+            if decoded < self.config.llama_slot_min_tokens:
+                continue
+            filename = f"slot_{alias}_{slot_id}"
+            body = {"id_slot": slot_id, "filename": filename}
+            try:
+                resp = request_json(
+                    "POST",
+                    f"{self.config.llama_base_url}/slots/{slot_id}?action=save",
+                    payload=body,
+                    timeout=120,
+                )
+                size_mb = round(float(resp.get("n_read", 0)) / (1024 * 1024), 1)
+                self._log(f"Saved KV slot {slot_id} ({decoded} tokens, {size_mb} MB, {filename})")
+                saved += 1
+            except Exception as exc:
+                self._log(f"Failed to save KV slot {slot_id}: {exc}")
+        if saved:
+            self._log(f"Saved {saved} KV slot(s) to {self.config.llama_slot_save_path}")
+        else:
+            self._log("No eligible KV slots to save")
+
+    def _restore_llama_slots(self) -> None:
+        if not self._llama_slot_persistence_supported():
+            self._log("Skipping KV slot restore: llama.cpp slot save/restore is not supported for multimodal servers")
+            return
+        alias = self._llama_slot_alias()
+        if not alias:
+            self._log("Skipping KV slot restore: no llama model alias available")
+            return
+        slot_files = self._llama_slot_files()
+        if not slot_files:
+            self._log(f"No saved KV slots found for {alias}")
+            return
+
+        restored = 0
+        self._log(f"Restoring {len(slot_files)} KV slot(s) for {alias}")
+        for file_path in slot_files:
+            suffix = file_path.name.removeprefix(f"slot_{alias}_")
+            try:
+                slot_id = int(suffix)
+            except ValueError:
+                self._log(f"Skipping malformed KV slot filename: {file_path.name}")
+                continue
+            body = {"id_slot": slot_id, "filename": file_path.name}
+            try:
+                resp = request_json(
+                    "POST",
+                    f"{self.config.llama_base_url}/slots/{slot_id}?action=restore",
+                    payload=body,
+                    timeout=120,
+                )
+                restored_tokens = int(resp.get("n_restored", 0))
+                timings = resp.get("timings") if isinstance(resp, dict) else {}
+                restore_ms = timings.get("restore_ms") if isinstance(timings, dict) else None
+                restore_label = f", {restore_ms} ms" if restore_ms is not None else ""
+                self._log(f"Restored KV slot {slot_id} ({restored_tokens} tokens{restore_label})")
+                restored += 1
+            except Exception as exc:
+                self._log(f"Failed to restore KV slot {slot_id}: {exc}")
+        self._log(f"Restored {restored}/{len(slot_files)} KV slot(s) from {self.config.llama_slot_save_path}")
+
     def _worker_loop(self) -> None:
         self._log("Worker thread started")
         while True:
@@ -412,6 +547,8 @@ class BrokerState:
                         self._start_llama_server()
                         self._log("Warming up llama-server")
                         self._warmup_llama_server()
+                        self._log("Restoring llama KV cache slots")
+                        self._restore_llama_slots()
                         self._log("llama-server restored and ready")
                     except Exception as exc:
                         restore_error = f"Failed to restore llama-server: {exc}"
@@ -508,8 +645,12 @@ class BrokerState:
             self._comfy_log_fh = None
 
     def _stop_llama_server(self) -> None:
+        if self.llama_is_ready():
+            self._log("Saving llama KV cache slots before shutdown")
+            self._save_llama_slots()
+
         subprocess.run(
-            ["taskkill", "/IM", "llama-server.exe", "/T", "/F"],
+            ["taskkill", "/IM", "llama-server.exe", "/F"],
             capture_output=True,
             text=True,
             creationflags=CREATE_NO_WINDOW,
@@ -547,6 +688,8 @@ class BrokerState:
             [
                 "--ctx-size",
                 str(self.config.llama_ctx_size),
+                "--slot-save-path",
+                str(self.config.llama_slot_save_path),
                 "--parallel",
                 str(self.config.llama_parallel),
                 "--n-gpu-layers",
@@ -572,11 +715,24 @@ class BrokerState:
         if self.config.llama_log_file:
             args.extend(["--log-file", str(self.config.llama_log_file)])
 
-        process = subprocess.Popen(
-            args,
-            cwd=str(self.config.llama_server_exe.parent),
-            creationflags=CREATE_NEW_CONSOLE,
-        )
+        if _WT_EXE:
+            # Launch as a new tab in the existing Windows Terminal window.
+            # Wrap with "cmd /c ... & exit 0" so the tab auto-closes when
+            # llama-server is killed (exit 0 triggers closeOnExit: graceful).
+            title = f"llama-server :{self.config.llama_port}"
+            inner_cmd = subprocess.list2cmdline(args) + " & exit 0"
+            wt_args = [_WT_EXE, "-w", "0", "new-tab", "--title", title, "--", "cmd", "/c", inner_cmd]
+            process = subprocess.Popen(
+                wt_args,
+                cwd=str(self.config.llama_server_exe.parent),
+                creationflags=CREATE_NO_WINDOW,
+            )
+        else:
+            process = subprocess.Popen(
+                args,
+                cwd=str(self.config.llama_server_exe.parent),
+                creationflags=CREATE_NEW_CONSOLE,
+            )
         self._log(f"Started llama-server process (pid={process.pid})")
 
         deadline = time.time() + 180
@@ -864,6 +1020,10 @@ def main() -> None:
     _raw_log(f"llama_server_exe: {config.llama_server_exe}")
     _raw_log(f"llama_model: {config.llama_model}")
     _raw_log(f"use_backend: {config.use_backend} | llama_port: {config.llama_port}")
+    if config.llama_mmproj and config.llama_mmproj.exists():
+        _raw_log("KV slot persistence: disabled for multimodal llama-server (--mmproj); upstream slot save/restore returns 501")
+    else:
+        _raw_log(f"KV slot persistence: enabled | slot_save_path={config.llama_slot_save_path}")
     _raw_log("Press Ctrl+C to stop")
 
     try:

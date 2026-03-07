@@ -4,6 +4,16 @@
 $useBackend = "llama-server"
 # -----------------------
 
+# Auto-relaunch inside Windows Terminal so all services open as tabs
+if (-not $env:WT_SESSION) {
+    $wtExe = Get-Command wt.exe -ErrorAction SilentlyContinue
+    if ($wtExe) {
+        $scriptPath = $MyInvocation.MyCommand.Path
+        wt.exe new-tab --title "OpenClaw Startup" -- powershell.exe -ExecutionPolicy Bypass -NoExit -File $scriptPath
+        exit
+    }
+}
+
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  OpenClaw Startup Script" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
@@ -12,6 +22,15 @@ Write-Host ""
 
 $brokerPort = 8791
 $brokerProcess = $null
+
+# Windows Terminal detected (guaranteed after auto-relaunch above)
+$useWTTabs = $null -ne $env:WT_SESSION
+if ($useWTTabs) {
+    Write-Host "  Windows Terminal: los servicios se abriran en pestanas" -ForegroundColor DarkCyan
+} else {
+    Write-Host "  Terminal clasica: los servicios se abriran en ventanas separadas" -ForegroundColor DarkCyan
+}
+Write-Host ""
 
 # Keep linked workspace synced with the latest main sandbox
 try {
@@ -139,11 +158,14 @@ else {
             Write-Host "  Flash attention: on, KV cache: f16, ctx-checkpoints: 32, no-mmap" -ForegroundColor Gray
             $chatTemplateFile = Join-Path $PSScriptRoot "models\qwen35-27b\chat-template.jinja"
             $llamaLogFile = Join-Path $PSScriptRoot "llama-server.log"
+            $slotCachePath = Join-Path $PSScriptRoot "slot-cache"
+            if (-not (Test-Path $slotCachePath)) { New-Item -ItemType Directory -Path $slotCachePath -Force | Out-Null }
             $llamaArgs = @(
                 "--model",               $modelFile,
                 "--mmproj",              $mmProjFile,
                 "--chat-template-file",  $chatTemplateFile,
                 "--ctx-size",            "131072",
+                "--slot-save-path",      $slotCachePath,
                 "--parallel",            "1",
                 "--n-gpu-layers",        "99",
                 "--flash-attn",          "on",
@@ -157,7 +179,13 @@ else {
                 "--ctx-checkpoints",     "32",
                 "--log-file",            $llamaLogFile
             )
-            Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
+            if ($useWTTabs) {
+                # Wrap with "cmd /c ... & exit 0" so the tab auto-closes when killed
+                $llamaCmd = ((@($llamaServerExe) + $llamaArgs) | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' '
+                wt.exe -w 0 new-tab --title "llama-server :$llamaPort" -- cmd /c "$llamaCmd & exit 0"
+            } else {
+                Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
+            }
             Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
             $maxWait = 120
             $waited = 0
@@ -301,8 +329,14 @@ if (Test-Path $brokerScript) {
             "-Port", "$brokerPort",
             "-LogFile", $brokerLogFile
         )
-        $brokerProcess = Start-Process $brokerLauncher -ArgumentList $brokerArgs -WindowStyle Normal -PassThru
-        Write-Host "  Broker lanzado en ventana separada (PID: $($brokerProcess.Id))..." -ForegroundColor Gray
+        if ($useWTTabs) {
+            wt.exe -w 0 new-tab --title "ComfyUI Broker :$brokerPort" -- $brokerLauncher $brokerArgs
+            $brokerProcess = $null  # WT tabs don't return a Process object
+            Write-Host "  Broker lanzado en pestana de Windows Terminal..." -ForegroundColor Gray
+        } else {
+            $brokerProcess = Start-Process $brokerLauncher -ArgumentList $brokerArgs -WindowStyle Normal -PassThru
+            Write-Host "  Broker lanzado en ventana separada (PID: $($brokerProcess.Id))..." -ForegroundColor Gray
+        }
         $maxWait = 30
         $waited = 0
         $brokerReady = $false
@@ -320,12 +354,20 @@ if (Test-Path $brokerScript) {
             Write-Host "[OK] Broker de ComfyUI listo (puerto $brokerPort)" -ForegroundColor Green
             Write-Host "  API: POST http://localhost:$brokerPort/v1/generate" -ForegroundColor Gray
             Write-Host "  Descarga: GET  http://localhost:$brokerPort/v1/file?type=output&filename=..." -ForegroundColor Gray
-            Write-Host "  Consola: ventana separada 'OpenClaw ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
+            if ($useWTTabs) {
+                Write-Host "  Consola: pestana 'ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
+            } else {
+                Write-Host "  Consola: ventana separada 'OpenClaw ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
+            }
             Write-Host "  Log: $brokerLogFile" -ForegroundColor Gray
         }
         else {
             Write-Host "[!] El broker no respondio a tiempo; revisa comfyui-broker.py" -ForegroundColor Yellow
-            Write-Host "    Consola: ventana separada del broker" -ForegroundColor Yellow
+            if ($useWTTabs) {
+                Write-Host "    Consola: pestana del broker en Windows Terminal" -ForegroundColor Yellow
+            } else {
+                Write-Host "    Consola: ventana separada del broker" -ForegroundColor Yellow
+            }
             Write-Host "    Log: $brokerLogFile" -ForegroundColor Yellow
         }
         }
@@ -339,7 +381,18 @@ else {
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  llama-server + Whisper + broker listos" -ForegroundColor Green
-Write-Host "  El gateway se lanzara desde WSL" -ForegroundColor Gray
+
+# Launch the WSL gateway as a tab in the same WT window
+if ($useWTTabs) {
+    $driveLetter = $PSScriptRoot.Substring(0,1).ToLower()
+    $wslDir = "/mnt/$driveLetter" + ($PSScriptRoot.Substring(2) -replace '\\','/')
+    Write-Host "  Lanzando gateway en pestana WSL..." -ForegroundColor DarkCyan
+    wt.exe -w 0 new-tab --title "OpenClaw Gateway (WSL)" -- wsl.exe -d Ubuntu -- bash -lc "cd '$wslDir' && ./start-openclaw-wsl.sh"
+    Write-Host "[OK] Gateway lanzado en pestana WSL" -ForegroundColor Green
+} else {
+    Write-Host "  El gateway se lanzara desde WSL manualmente" -ForegroundColor Gray
+}
+
 Write-Host "  Presiona Ctrl+C para detener todo" -ForegroundColor Gray
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
