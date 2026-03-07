@@ -139,6 +139,14 @@ sync_skills() {
     cp -a "${win_ws_skills}/." "${wsl_ws_skills}/"
     echo "[skills] Sincronizadas workspace skills desde Windows ($(ls -1 "${wsl_ws_skills}" | wc -l) skills)"
   fi
+
+  local repo_comfyui_skill="${SCRIPT_DIR}/agent_sandbox_linked/skills/comfyui-local"
+  if [[ -d "${repo_comfyui_skill}" ]]; then
+    mkdir -p "${win_ws_skills}/comfyui-local" "${wsl_ws_skills}/comfyui-local"
+    cp -a "${repo_comfyui_skill}/." "${win_ws_skills}/comfyui-local/"
+    cp -a "${repo_comfyui_skill}/." "${wsl_ws_skills}/comfyui-local/"
+    echo "[skills] comfyui-local actualizado desde repo a Windows y WSL"
+  fi
 }
 
 sync_workspace_all() {

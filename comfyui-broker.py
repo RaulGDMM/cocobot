@@ -871,6 +871,9 @@ class BrokerHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/generate":
             self._handle_generate()
             return
+        if self.path == "/v1/upload":
+            self._handle_upload()
+            return
         self.send_error(404, "Not Found")
 
     def _handle_generate(self) -> None:
@@ -955,6 +958,31 @@ class BrokerHandler(BaseHTTPRequestHandler):
             raise ValueError("requested file is outside allowed directory") from exc
 
         return resolved
+
+    def _handle_upload(self) -> None:
+        """Accept a binary image upload → save to ComfyUI input dir, return filename."""
+        content_length = int(self.headers.get("Content-Length", 0))
+        if content_length <= 0:
+            self._send_json(400, {"error": "Empty body"})
+            return
+        max_size = 50 * 1024 * 1024  # 50 MB
+        if content_length > max_size:
+            self._send_json(413, {"error": f"File too large (max {max_size} bytes)"})
+            return
+
+        body = self.rfile.read(content_length)
+        ext = ".png"
+        ct = (self.headers.get("Content-Type") or "").lower()
+        if "jpeg" in ct or "jpg" in ct:
+            ext = ".jpg"
+        elif "webp" in ct:
+            ext = ".webp"
+
+        filename = f"openclaw-upload-{uuid.uuid4().hex[:12]}{ext}"
+        target = self.state.config.comfy_input_dir / filename
+        target.write_bytes(body)
+        self.state._log(f"Uploaded {len(body)} bytes -> {target}")
+        self._send_json(200, {"filename": filename, "size": len(body)})
 
     def _build_jobs(self, payload: dict[str, Any]) -> list[Job]:
         workflow = payload.get("workflow")
