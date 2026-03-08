@@ -831,24 +831,27 @@ class BrokerState:
         outputs_root = record.get("outputs", {})
         results: list[dict[str, Any]] = []
         for node_id, node_output in outputs_root.items():
-            images = node_output.get("images", []) if isinstance(node_output, dict) else []
-            for image in images:
-                filename = image.get("filename")
-                if not filename:
-                    continue
-                subfolder = image.get("subfolder", "")
-                image_type = image.get("type", "output")
-                base_dir = self.config.comfy_output_dir if image_type == "output" else self.config.comfy_input_dir
-                path = base_dir / subfolder / filename if subfolder else base_dir / filename
-                results.append(
-                    {
-                        "node_id": node_id,
-                        "filename": filename,
-                        "subfolder": subfolder,
-                        "type": image_type,
-                        "path": str(path),
-                    }
-                )
+            if not isinstance(node_output, dict):
+                continue
+            for media_key in ("images", "audio", "gifs"):
+                items = node_output.get(media_key, [])
+                for item in items:
+                    filename = item.get("filename")
+                    if not filename:
+                        continue
+                    subfolder = item.get("subfolder", "")
+                    item_type = item.get("type", "output")
+                    base_dir = self.config.comfy_output_dir if item_type == "output" else self.config.comfy_input_dir
+                    path = base_dir / subfolder / filename if subfolder else base_dir / filename
+                    results.append(
+                        {
+                            "node_id": node_id,
+                            "filename": filename,
+                            "subfolder": subfolder,
+                            "type": item_type,
+                            "path": str(path),
+                        }
+                    )
         return results
 
 

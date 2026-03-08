@@ -149,6 +149,62 @@ sync_skills() {
   fi
 }
 
+sync_agent_sandbox() {
+  # Targeted bidirectional sync between agent_sandbox_linked (developer view)
+  # and the container workspace bind-mount (/root/.openclaw/workspace).
+  # Only syncs root text files (.md, .py) and the skills/ directory —
+  # NOT generated content (images, videos, html, etc.) which would be too slow
+  # across the NTFS ↔ ext4 boundary.
+  local sandbox="${SCRIPT_DIR}/agent_sandbox_linked"
+  local wsl_ws="/root/.openclaw/workspace"
+
+  if [[ ! -d "${sandbox}" ]]; then
+    echo "[agent-sandbox] agent_sandbox_linked no existe, saltando sync"
+    return
+  fi
+
+  mkdir -p "${wsl_ws}"
+  local count=0
+
+  # --- Root text files: bidirectional, newest wins ---
+  # 1. Container → sandbox (Cocobot's changes)
+  for f in "${wsl_ws}"/*.md "${wsl_ws}"/*.py; do
+    [[ -f "$f" ]] || continue
+    local name; name="$(basename "$f")"
+    local target="${sandbox}/${name}"
+    if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
+      cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
+    fi
+  done
+  # 2. Sandbox → container (developer's changes, wins on tie)
+  for f in "${sandbox}"/*.md "${sandbox}"/*.py; do
+    [[ -f "$f" ]] || continue
+    local name; name="$(basename "$f")"
+    local target="${wsl_ws}/${name}"
+    if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
+      cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
+    fi
+  done
+
+  # --- Skills directory: use cp -ru (only copy if newer) ---
+  if [[ -d "${wsl_ws}/skills" ]]; then
+    cp -ru "${wsl_ws}/skills/." "${sandbox}/skills/" 2>/dev/null || true
+  fi
+  if [[ -d "${sandbox}/skills" ]]; then
+    cp -ru "${sandbox}/skills/." "${wsl_ws}/skills/" 2>/dev/null || true
+  fi
+
+  # --- Scripts directory ---
+  if [[ -d "${wsl_ws}/scripts" ]]; then
+    cp -ru "${wsl_ws}/scripts/." "${sandbox}/scripts/" 2>/dev/null || true
+  fi
+  if [[ -d "${sandbox}/scripts" ]]; then
+    cp -ru "${sandbox}/scripts/." "${wsl_ws}/scripts/" 2>/dev/null || true
+  fi
+
+  echo "[agent-sandbox] Sincronizado (${count} archivos raíz + skills + scripts)"
+}
+
 sync_workspace_all() {
   # Sync ALL workspace files from Windows → WSL (personality, identity, memory, etc.)
   local win_base="/mnt/c/Users/Raúl/.openclaw"
@@ -402,6 +458,10 @@ cleanup() {
     echo "[OK] Servidor Whisper detenido"
   fi
   # Note: llama-server is managed by PowerShell on Windows, not stopped from WSL
+
+  # Final sync: container → sandbox (save Cocobot changes from this session)
+  echo "[cleanup] Sincronizando cambios del container al sandbox..."
+  sync_agent_sandbox 2>/dev/null || true
 }
 
 patch_openclaw_backend() {
@@ -649,6 +709,7 @@ sync_workspace_all
 sync_workspace_memory
 sync_workspace_scripts
 sync_skills
+sync_agent_sandbox
 wait_for_docker
 
 case "${USE_BACKEND}" in
