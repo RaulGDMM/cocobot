@@ -128,9 +128,17 @@ def request_json(method: str, url: str, payload: Any | None = None, timeout: flo
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode("utf-8")
     req = urlrequest.Request(url, data=data, headers=headers, method=method)
-    with urlrequest.urlopen(req, timeout=timeout) as response:
-        raw = response.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urlerror.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:2000]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} {exc.reason}: {body}") from exc
 
 
 def url_ok(url: str, timeout: float = 3.0) -> bool:
@@ -530,7 +538,7 @@ class BrokerState:
             try:
                 for job in batch:
                     try:
-                        self._log(f"Running job {job.job_id}")
+                        self._log(f"Running job {job.job_id} (timeout={job.timeout_seconds}s)")
                         job.result = self._run_job(job)
                         self.total_jobs_processed += 1
                     except Exception as exc:
