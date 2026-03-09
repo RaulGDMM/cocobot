@@ -22,6 +22,7 @@ Write-Host ""
 
 $brokerPort = 8791
 $brokerProcess = $null
+$llamaNeedsWarmup = $false
 
 # Windows Terminal detected (guaranteed after auto-relaunch above)
 $useWTTabs = $null -ne $env:WT_SESSION
@@ -186,30 +187,25 @@ else {
             } else {
                 Start-Process $llamaServerExe -ArgumentList $llamaArgs -WindowStyle Minimized
             }
-            Write-Host "  Esperando a que llama-server inicie..." -ForegroundColor Yellow
-            $maxWait = 120
-            $waited = 0
-            $llamaReady = $false
-            while ($waited -lt $maxWait) {
-                Start-Sleep -Seconds 3
-                $waited += 3
-                try {
-                    $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
-                    $llamaReady = $true
-                    break
-                } catch {}
-                Write-Host "  Cargando modelo... ($waited/$maxWait segundos)" -ForegroundColor Gray
-            }
-            if ($llamaReady) {
-                Write-Host "[OK] llama-server listo (puerto $llamaPort)" -ForegroundColor Green
-                Write-Host "  Log: $llamaLogFile" -ForegroundColor Gray
-                Invoke-LlamaWarmup -Port $llamaPort
-            }
-            else {
-                Write-Host "[!] llama-server puede seguir cargando el modelo" -ForegroundColor Yellow
-            }
+            $llamaNeedsWarmup = $true
+            Write-Host "  llama-server lanzado (modelo se carga en segundo plano)" -ForegroundColor Gray
+            Write-Host "  Log: $llamaLogFile" -ForegroundColor Gray
         }
     }
+}
+
+Write-Host ""
+
+# Gateway WSL: lanzar lo antes posible (tiene su propio arranque largo con Docker sync).
+# Lo hacemos antes de whisper/broker para que se solapen.
+if ($useWTTabs) {
+    $driveLetter = $PSScriptRoot.Substring(0,1).ToLower()
+    $wslDir = "/mnt/$driveLetter" + ($PSScriptRoot.Substring(2) -replace '\\','/')
+    Write-Host "  Lanzando gateway en pestana WSL..." -ForegroundColor DarkCyan
+    wt.exe -w 0 new-tab --title "OpenClaw Gateway (WSL)" -- wsl.exe -d Ubuntu -- bash -lc "cd '$wslDir' && ./start-openclaw-wsl.sh"
+    Write-Host "[OK] Gateway lanzado en pestana WSL (arrancara en paralelo)" -ForegroundColor Green
+} else {
+    Write-Host "  El gateway se lanzara desde WSL manualmente" -ForegroundColor Gray
 }
 
 Write-Host ""
@@ -229,9 +225,7 @@ if (Test-Path $whisperScript) {
     }
     else {
         $whisperProcess = Start-Process py -ArgumentList "-3.12", $whisperScript, "--model", "medium" -WindowStyle Hidden -PassThru
-        Write-Host "  Esperando a que Whisper inicie (PID: $($whisperProcess.Id))..." -ForegroundColor Gray
-        Start-Sleep -Seconds 2
-        Write-Host "[OK] Servidor Whisper iniciado (modelo se carga con primer audio)" -ForegroundColor Green
+        Write-Host "[OK] Servidor Whisper lanzado (PID: $($whisperProcess.Id), modelo se carga con primer audio)" -ForegroundColor Green
     }
 }
 else {
@@ -337,39 +331,8 @@ if (Test-Path $brokerScript) {
             $brokerProcess = Start-Process $brokerLauncher -ArgumentList $brokerArgs -WindowStyle Normal -PassThru
             Write-Host "  Broker lanzado en ventana separada (PID: $($brokerProcess.Id))..." -ForegroundColor Gray
         }
-        $maxWait = 30
-        $waited = 0
-        $brokerReady = $false
-        while ($waited -lt $maxWait) {
-            Start-Sleep -Seconds 1
-            $waited += 1
-            try {
-                $null = Invoke-RestMethod -Uri "http://localhost:${brokerPort}/health" -Method Get -TimeoutSec 10 -ErrorAction Stop
-                $brokerReady = $true
-                break
-            } catch {}
-        }
-
-        if ($brokerReady) {
-            Write-Host "[OK] Broker de ComfyUI listo (puerto $brokerPort)" -ForegroundColor Green
-            Write-Host "  API: POST http://localhost:$brokerPort/v1/generate" -ForegroundColor Gray
-            Write-Host "  Descarga: GET  http://localhost:$brokerPort/v1/file?type=output&filename=..." -ForegroundColor Gray
-            if ($useWTTabs) {
-                Write-Host "  Consola: pestana 'ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
-            } else {
-                Write-Host "  Consola: ventana separada 'OpenClaw ComfyUI Broker :$brokerPort'" -ForegroundColor Gray
-            }
-            Write-Host "  Log: $brokerLogFile" -ForegroundColor Gray
-        }
-        else {
-            Write-Host "[!] El broker no respondio a tiempo; revisa comfyui-broker.py" -ForegroundColor Yellow
-            if ($useWTTabs) {
-                Write-Host "    Consola: pestana del broker en Windows Terminal" -ForegroundColor Yellow
-            } else {
-                Write-Host "    Consola: ventana separada del broker" -ForegroundColor Yellow
-            }
-            Write-Host "    Log: $brokerLogFile" -ForegroundColor Yellow
-        }
+        Write-Host "[OK] Broker de ComfyUI lanzado (puerto $brokerPort)" -ForegroundColor Green
+        Write-Host "  Log: $brokerLogFile" -ForegroundColor Gray
         }
     }
 }
@@ -379,20 +342,39 @@ else {
 }
 
 Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  llama-server + Whisper + broker listos" -ForegroundColor Green
 
-# Launch the WSL gateway as a tab in the same WT window
-if ($useWTTabs) {
-    $driveLetter = $PSScriptRoot.Substring(0,1).ToLower()
-    $wslDir = "/mnt/$driveLetter" + ($PSScriptRoot.Substring(2) -replace '\\','/')
-    Write-Host "  Lanzando gateway en pestana WSL..." -ForegroundColor DarkCyan
-    wt.exe -w 0 new-tab --title "OpenClaw Gateway (WSL)" -- wsl.exe -d Ubuntu -- bash -lc "cd '$wslDir' && ./start-openclaw-wsl.sh"
-    Write-Host "[OK] Gateway lanzado en pestana WSL" -ForegroundColor Green
-} else {
-    Write-Host "  El gateway se lanzara desde WSL manualmente" -ForegroundColor Gray
+# Warm-up: wait for llama-server to load the model into VRAM.
+# Runs AFTER all other services are launched, so they start in parallel.
+if ($llamaNeedsWarmup) {
+    Write-Host ""
+    Write-Host "  Esperando a que llama-server cargue el modelo..." -ForegroundColor Yellow
+    $maxWait = 180
+    $waited = 0
+    $llamaReady = $false
+    while ($waited -lt $maxWait) {
+        Start-Sleep -Seconds 3
+        $waited += 3
+        try {
+            $null = Invoke-RestMethod -Uri "http://localhost:${llamaPort}/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
+            $llamaReady = $true
+            break
+        } catch {}
+        if ($waited % 15 -eq 0) {
+            Write-Host "  Cargando modelo... ($waited s)" -ForegroundColor Gray
+        }
+    }
+    if ($llamaReady) {
+        Write-Host "[OK] llama-server listo (puerto $llamaPort)" -ForegroundColor Green
+        Invoke-LlamaWarmup -Port $llamaPort
+    }
+    else {
+        Write-Host "[!] llama-server puede seguir cargando; warm-up se hara con la primera peticion" -ForegroundColor Yellow
+    }
 }
 
+Write-Host ""
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "  Todos los servicios lanzados" -ForegroundColor Green
 Write-Host "  Presiona Ctrl+C para detener todo" -ForegroundColor Gray
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""

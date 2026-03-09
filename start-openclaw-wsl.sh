@@ -18,6 +18,8 @@ WHISPER_HOST="host.docker.internal"
 POWERSHELL_EXE="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSION_MARKER="/tmp/.openclaw-session-marker"
+CLEANUP_DONE=0
 WHISPER_PID=""
 GATEWAY_PID=""
 WHISPER_MODE=""
@@ -207,6 +209,73 @@ sync_agent_sandbox() {
   fi
 
   echo "[agent-sandbox] Sincronizado (${count} archivos raíz + skills + scripts)"
+}
+
+sync_agent_sandbox_fast() {
+  # Fast incremental sync: only files modified DURING this session.
+  # Uses the session marker timestamp to avoid full-tree traversal over /mnt/c/.
+  local sandbox="${SCRIPT_DIR}/agent_sandbox_linked"
+  local wsl_ws="/root/.openclaw/workspace"
+
+  if [[ ! -d "${sandbox}" ]]; then
+    echo "[agent-sandbox] agent_sandbox_linked no existe, saltando sync"
+    return
+  fi
+
+  if [[ ! -f "${SESSION_MARKER}" ]]; then
+    # No marker — fall back to full sync
+    sync_agent_sandbox
+    return
+  fi
+
+  local count=0
+
+  # --- Root files: only those newer than session start ---
+  local exts="md py png mp3 flac mp4 html wav"
+  for ext in $exts; do
+    while IFS= read -r -d '' f; do
+      local name; name="$(basename "$f")"
+      cp -f "$f" "${sandbox}/${name}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${wsl_ws}" -maxdepth 1 -name "*.${ext}" -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+    while IFS= read -r -d '' f; do
+      local name; name="$(basename "$f")"
+      cp -f "$f" "${wsl_ws}/${name}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${sandbox}" -maxdepth 1 -name "*.${ext}" -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+  done
+
+  # --- Skills: only changed files (find -newer avoids full stat traversal) ---
+  if [[ -d "${wsl_ws}/skills" ]]; then
+    while IFS= read -r -d '' f; do
+      local rel="${f#${wsl_ws}/skills/}"
+      mkdir -p "${sandbox}/skills/$(dirname "${rel}")" 2>/dev/null
+      cp -f "$f" "${sandbox}/skills/${rel}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${wsl_ws}/skills" -type f -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+  fi
+  if [[ -d "${sandbox}/skills" ]]; then
+    while IFS= read -r -d '' f; do
+      local rel="${f#${sandbox}/skills/}"
+      mkdir -p "${wsl_ws}/skills/$(dirname "${rel}")" 2>/dev/null
+      cp -f "$f" "${wsl_ws}/skills/${rel}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${sandbox}/skills" -type f -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+  fi
+
+  # --- Scripts: same pattern ---
+  if [[ -d "${wsl_ws}/scripts" ]]; then
+    while IFS= read -r -d '' f; do
+      local rel="${f#${wsl_ws}/scripts/}"
+      mkdir -p "${sandbox}/scripts/$(dirname "${rel}")" 2>/dev/null
+      cp -f "$f" "${sandbox}/scripts/${rel}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${wsl_ws}/scripts" -type f -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+  fi
+  if [[ -d "${sandbox}/scripts" ]]; then
+    while IFS= read -r -d '' f; do
+      local rel="${f#${sandbox}/scripts/}"
+      mkdir -p "${wsl_ws}/scripts/$(dirname "${rel}")" 2>/dev/null
+      cp -f "$f" "${wsl_ws}/scripts/${rel}" 2>/dev/null && count=$((count + 1))
+    done < <(find "${sandbox}/scripts" -type f -newer "${SESSION_MARKER}" -print0 2>/dev/null)
+  fi
+
+  echo "[agent-sandbox] Sync rápido: ${count} archivos modificados esta sesión"
 }
 
 sync_workspace_all() {
@@ -446,6 +515,12 @@ start_whisper() {
 }
 
 cleanup() {
+  # Guard against running twice (INT fires cleanup, then EXIT fires it again)
+  if [[ "${CLEANUP_DONE}" -eq 1 ]]; then
+    return
+  fi
+  CLEANUP_DONE=1
+
   if [[ -n "${GATEWAY_PID}" ]] && kill -0 "${GATEWAY_PID}" >/dev/null 2>&1; then
     echo "[cleanup] Deteniendo OpenClaw Gateway (PID: ${GATEWAY_PID})..."
     kill -INT "${GATEWAY_PID}" >/dev/null 2>&1 || true
@@ -463,9 +538,12 @@ cleanup() {
   fi
   # Note: llama-server is managed by PowerShell on Windows, not stopped from WSL
 
-  # Final sync: container → sandbox (save Cocobot changes from this session)
-  echo "[cleanup] Sincronizando cambios del container al sandbox..."
-  sync_agent_sandbox 2>/dev/null || true
+  # Final sync: only files changed during this session (fast, avoids full /mnt/c/ traversal)
+  echo "[cleanup] Sincronizando cambios de esta sesión..."
+  sync_agent_sandbox_fast 2>/dev/null || true
+
+  # Exit cleanly so Windows Terminal doesn't show "press Ctrl+D / Enter to restart"
+  exit 0
 }
 
 patch_openclaw_backend() {
@@ -714,6 +792,7 @@ sync_workspace_memory
 sync_workspace_scripts
 sync_skills
 sync_agent_sandbox
+touch "${SESSION_MARKER}"  # Mark session start for fast cleanup sync
 wait_for_docker
 
 case "${USE_BACKEND}" in
