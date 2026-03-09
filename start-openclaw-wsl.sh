@@ -152,9 +152,7 @@ sync_skills() {
 sync_agent_sandbox() {
   # Targeted bidirectional sync between agent_sandbox_linked (developer view)
   # and the container workspace bind-mount (/root/.openclaw/workspace).
-  # Only syncs root text files (.md, .py) and the skills/ directory —
-  # NOT generated content (images, videos, html, etc.) which would be too slow
-  # across the NTFS ↔ ext4 boundary.
+  # Syncs root files (text + media) and the skills/ & scripts/ directories.
   local sandbox="${SCRIPT_DIR}/agent_sandbox_linked"
   local wsl_ws="/root/.openclaw/workspace"
 
@@ -166,24 +164,30 @@ sync_agent_sandbox() {
   mkdir -p "${wsl_ws}"
   local count=0
 
-  # --- Root text files: bidirectional, newest wins ---
+  # --- Root files: bidirectional, newest wins ---
+  # Extensions: text (.md .py) + media (.png .mp3 .flac .mp4 .html .wav)
+  local exts="md py png mp3 flac mp4 html wav"
   # 1. Container → sandbox (Cocobot's changes)
-  for f in "${wsl_ws}"/*.md "${wsl_ws}"/*.py; do
-    [[ -f "$f" ]] || continue
-    local name; name="$(basename "$f")"
-    local target="${sandbox}/${name}"
-    if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
-      cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
-    fi
+  for ext in $exts; do
+    for f in "${wsl_ws}"/*.${ext}; do
+      [[ -f "$f" ]] || continue
+      local name; name="$(basename "$f")"
+      local target="${sandbox}/${name}"
+      if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
+        cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
+      fi
+    done
   done
   # 2. Sandbox → container (developer's changes, wins on tie)
-  for f in "${sandbox}"/*.md "${sandbox}"/*.py; do
-    [[ -f "$f" ]] || continue
-    local name; name="$(basename "$f")"
-    local target="${wsl_ws}/${name}"
-    if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
-      cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
-    fi
+  for ext in $exts; do
+    for f in "${sandbox}"/*.${ext}; do
+      [[ -f "$f" ]] || continue
+      local name; name="$(basename "$f")"
+      local target="${wsl_ws}/${name}"
+      if [[ ! -f "${target}" ]] || [[ "$f" -nt "${target}" ]]; then
+        cp -f "$f" "${target}" 2>/dev/null && count=$((count + 1))
+      fi
+    done
   done
 
   # --- Skills directory: use cp -ru (only copy if newer) ---
