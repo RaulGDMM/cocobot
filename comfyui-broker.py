@@ -24,6 +24,15 @@ Optional fields:
   "client_id": "custom-client-id",
   "replacements": {"__PROMPT__": "...", "cat.png": "real_input.png"}
 
+  POST /v1/gpu-exec        (run a command with GPU access — swaps llama-server)
+  {
+    "command": ["uv", "run", "generate_speech.py", "--text", "hello"],
+    "timeout_seconds": 300,
+    "cwd": "/some/dir",        (optional)
+    "wsl": true,               (optional — wraps command with "wsl -d Ubuntu --")
+    "async": false             (optional — if true, returns job_id immediately)
+  }
+
 The broker intentionally stays generic: it accepts ready-to-run ComfyUI API JSON.
 Later skill wrappers can export API workflows and replace placeholders before calling it.
 """
@@ -314,6 +323,18 @@ class Job:
     error: str | None = None
 
 
+@dataclass(slots=True)
+class GpuExecJob:
+    command: list[str]
+    timeout_seconds: int
+    cwd: str | None = None
+    created_at: float = field(default_factory=time.time)
+    job_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    event: threading.Event = field(default_factory=threading.Event)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
 class BrokerState:
     def __init__(self, config: BrokerConfig) -> None:
         self.config = config
@@ -329,7 +350,11 @@ class BrokerState:
         self.total_batches_processed = 0
         self.comfy_process: subprocess.Popen[str] | None = None
         self.comfy_started_by_broker = False
+        self.gpu_exec_queue: list[GpuExecJob] = []
+        self.gpu_exec_cond = threading.Condition()
+        self.gpu_exec_worker = threading.Thread(target=self._gpu_exec_worker_loop, name="gpu-exec-worker", daemon=True)
         self.worker.start()
+        self.gpu_exec_worker.start()
 
     def _log(self, message: str) -> None:
         _raw_log(message)
@@ -337,11 +362,15 @@ class BrokerState:
     def status(self) -> dict[str, Any]:
         with self.queue_cond:
             queue_size = len(self.queue)
+        with self.gpu_exec_cond:
+            gpu_exec_queue_size = len(self.gpu_exec_queue)
         return {
             "status": "ok",
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "queue_size": queue_size,
+            "gpu_exec_queue_size": gpu_exec_queue_size,
             "worker_alive": self.worker.is_alive(),
+            "gpu_exec_worker_alive": self.gpu_exec_worker.is_alive(),
             "batch_wait_seconds": self.config.batch_wait_seconds,
             "batch_max": self.config.batch_max,
             "last_batch_size": self.last_batch_size,
@@ -358,6 +387,11 @@ class BrokerState:
         with self.queue_cond:
             self.queue.append(job)
             self.queue_cond.notify()
+
+    def enqueue_gpu_exec(self, job: GpuExecJob) -> None:
+        with self.gpu_exec_cond:
+            self.gpu_exec_queue.append(job)
+            self.gpu_exec_cond.notify()
 
     def comfy_is_ready(self) -> bool:
         return url_ok(f"{self.config.comfy_base_url}/queue", timeout=2.0)
@@ -607,6 +641,8 @@ class BrokerState:
             "--user-directory",
             str(self.config.comfy_user_dir),
             "--disable-auto-launch",
+            "--reserve-vram", "2.0",
+            "--disable-smart-memory",
         ]
 
         if self.config.comfy_extra_model_paths_config and self.config.comfy_extra_model_paths_config.exists():
@@ -614,6 +650,9 @@ class BrokerState:
                 "--extra-model-paths-config",
                 str(self.config.comfy_extra_model_paths_config),
             ])
+
+        comfy_env = os.environ.copy()
+        comfy_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:512"
 
         comfy_log_path = self.config.broker_log_file.parent / "comfyui-process.log" if self.config.broker_log_file else None
         if comfy_log_path:
@@ -624,6 +663,7 @@ class BrokerState:
         self.comfy_process = subprocess.Popen(
             args,
             cwd=str(self.config.comfy_app_dir),
+            env=comfy_env,
             creationflags=CREATE_NO_WINDOW,
             stdout=self._comfy_log_fh or subprocess.DEVNULL,
             stderr=subprocess.STDOUT if self._comfy_log_fh else subprocess.DEVNULL,
@@ -836,6 +876,86 @@ class BrokerState:
         except Exception:
             return
 
+    # -- gpu-exec worker (arbitrary GPU commands with llama swap) -----------
+
+    def _gpu_exec_worker_loop(self) -> None:
+        self._log("gpu-exec worker thread started")
+        while True:
+            with self.gpu_exec_cond:
+                while not self.gpu_exec_queue:
+                    self.gpu_exec_cond.wait()
+                job = self.gpu_exec_queue.pop(0)
+
+            try:
+                self._process_gpu_exec(job)
+            except Exception as exc:
+                self._log(f"gpu-exec worker exception: {exc}")
+                self._log(traceback.format_exc())
+                self.last_error = str(exc)
+                job.error = str(exc)
+            finally:
+                job.event.set()
+
+    def _process_gpu_exec(self, job: GpuExecJob) -> None:
+        restore_error: str | None = None
+
+        with self.swap_lock:
+            llama_was_running = self.llama_is_ready()
+            whisper_was_running = self.whisper_is_running()
+            self._log(f"gpu-exec {job.job_id}: starting command; llama_running={llama_was_running}, whisper_running={whisper_was_running}")
+            if whisper_was_running:
+                self._stop_whisper_server()
+            if llama_was_running:
+                self._log("Stopping llama-server to free VRAM for gpu-exec")
+                self._stop_llama_server()
+
+            try:
+                result = subprocess.run(
+                    job.command,
+                    capture_output=True,
+                    text=True,
+                    timeout=job.timeout_seconds,
+                    cwd=job.cwd,
+                )
+                job.result = {
+                    "job_id": job.job_id,
+                    "exit_code": result.returncode,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                }
+                self._log(f"gpu-exec {job.job_id}: exit_code={result.returncode}")
+                if result.returncode != 0:
+                    job.error = f"Command exited with code {result.returncode}"
+            except subprocess.TimeoutExpired:
+                job.error = f"Command timed out after {job.timeout_seconds}s"
+                job.result = {"job_id": job.job_id, "exit_code": -1, "stdout": "", "stderr": "Timed out"}
+                self._log(f"gpu-exec {job.job_id}: TIMED OUT")
+            except FileNotFoundError as exc:
+                job.error = f"Command not found: {exc}"
+                self._log(f"gpu-exec {job.job_id}: {job.error}")
+            finally:
+                if llama_was_running:
+                    try:
+                        self._log("Restarting llama-server after gpu-exec")
+                        self._start_llama_server()
+                        self._warmup_llama_server()
+                        self._restore_llama_slots()
+                        self._log("llama-server restored and ready after gpu-exec")
+                    except Exception as exc:
+                        restore_error = f"Failed to restore llama-server: {exc}"
+                        self.last_error = restore_error
+                        self._log(restore_error)
+                if whisper_was_running:
+                    try:
+                        self._start_whisper_server()
+                    except Exception as exc:
+                        self._log(f"Warning: failed to restart whisper-server: {exc}")
+
+        if restore_error and not job.error:
+            job.error = restore_error
+
+    # -- ComfyUI job execution -----------------------------------------------
+
     def _run_job(self, job: Job) -> dict[str, Any]:
         client_id = f"openclaw-broker-{uuid.uuid4()}"
         response = request_json(
@@ -952,6 +1072,12 @@ class BrokerHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/generate":
             self._handle_generate()
             return
+        if self.path == "/v1/gpu-exec":
+            self._handle_gpu_exec()
+            return
+        if self.path == "/v1/gpu-exec-poll":
+            self._handle_gpu_exec_poll()
+            return
         if self.path == "/v1/upload":
             self._handle_upload()
             return
@@ -1039,6 +1165,65 @@ class BrokerHandler(BaseHTTPRequestHandler):
             raise ValueError("requested file is outside allowed directory") from exc
 
         return resolved
+
+    def _handle_gpu_exec(self) -> None:
+        """Accept a gpu-exec request: run a command with GPU access (swaps llama-server).
+
+        Blocking mode (default): waits for the command to finish and returns result.
+        Async mode (async=true): queues the job and returns immediately with job_id.
+        """
+        try:
+            payload = self._read_json_body()
+        except Exception as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        command = payload.get("command")
+        if not command or not isinstance(command, list):
+            self._send_json(400, {"error": "command must be a non-empty list of strings"})
+            return
+        for i, arg in enumerate(command):
+            if not isinstance(arg, str):
+                self._send_json(400, {"error": f"command[{i}] must be a string"})
+                return
+
+        timeout_seconds = int(payload.get("timeout_seconds", 300))
+        cwd = payload.get("cwd")
+        async_mode = payload.get("async", False)
+        use_wsl = payload.get("wsl", False)
+
+        # Auto-wrap command with WSL if requested
+        if use_wsl:
+            command = ["wsl", "-d", "Ubuntu", "--"] + command
+
+        job = GpuExecJob(
+            command=command,
+            timeout_seconds=timeout_seconds,
+            cwd=cwd,
+        )
+        self.state.enqueue_gpu_exec(job)
+        self.state._log(f"gpu-exec job {job.job_id} queued (timeout={timeout_seconds}s, async={async_mode})")
+
+        if async_mode:
+            self._send_json(202, {"status": "queued", "job_id": job.job_id})
+            return
+
+        # Blocking: wait for completion
+        if not job.event.wait(timeout=timeout_seconds + 120):
+            self._send_json(504, {"error": "Timed out waiting for gpu-exec result", "job_id": job.job_id})
+            return
+
+        status_code = 200 if not job.error else 500
+        response: dict[str, Any] = {"status": "ok" if not job.error else "error", "job_id": job.job_id}
+        if job.result:
+            response.update(job.result)
+        if job.error:
+            response["error"] = job.error
+        self._send_json(status_code, response)
+
+    def _handle_gpu_exec_poll(self) -> None:
+        """Poll for a gpu-exec job result (unused for now — reserved for async mode)."""
+        self._send_json(501, {"error": "Poll not implemented yet; use blocking mode"})
 
     def _handle_upload(self) -> None:
         """Accept a binary file upload (image or audio) → save to ComfyUI input dir, return filename."""
