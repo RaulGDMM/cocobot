@@ -33,16 +33,6 @@ if ($useWTTabs) {
 }
 Write-Host ""
 
-# Keep linked workspace synced with the latest main sandbox
-try {
-    $syncScript = Join-Path $PSScriptRoot "sync-agent-sandbox-link.ps1"
-    if (Test-Path $syncScript) {
-        & $syncScript | Out-Null
-    }
-} catch {
-    Write-Host "[sync-link] Aviso: no se pudo sincronizar agent_sandbox_linked ($($_.Exception.Message))" -ForegroundColor Yellow
-}
-
 # --- Helper: warm-up ---
 
 function Invoke-LlamaWarmup {
@@ -154,7 +144,7 @@ else {
         else {
             Write-Host "[X] llama-server no esta corriendo. Iniciando..." -ForegroundColor Red
             Write-Host "  Modelo: Qwen3.5-27B-UD-Q4_K_XL (17.6 GB, vision, Unsloth Dynamic 2.0)" -ForegroundColor Gray
-            Write-Host "  llama.cpp: b8213 (CUDA 13.1)" -ForegroundColor Gray
+            Write-Host "  llama.cpp: b8308 (CUDA 13.1)" -ForegroundColor Gray
             Write-Host "  Contexto: 131072 tokens (unified KV f16, 1 slot)" -ForegroundColor Gray
             Write-Host "  Flash attention: on, KV cache: f16, ctx-checkpoints: 32, no-mmap" -ForegroundColor Gray
             $chatTemplateFile = Join-Path $PSScriptRoot "models\qwen35-27b\chat-template.jinja"

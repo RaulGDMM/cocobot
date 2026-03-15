@@ -19,7 +19,7 @@ Request format:
 
 Optional fields:
   "copies": 4,
-  "timeout_seconds": 900,
+  "timeout_seconds": 1800,
   "batch_wait_seconds": 5,
   "client_id": "custom-client-id",
   "replacements": {"__PROMPT__": "...", "cat.png": "real_input.png"}
@@ -265,7 +265,7 @@ class BrokerConfig:
             broker_port=broker_port_override or env_int("OPENCLAW_BROKER_PORT", 8791),
             batch_wait_seconds=env_float("OPENCLAW_BATCH_WAIT_SECONDS", 5.0),
             batch_max=env_int("OPENCLAW_BATCH_MAX", 20),
-            default_timeout_seconds=env_int("OPENCLAW_DEFAULT_GENERATION_TIMEOUT", 900),
+            default_timeout_seconds=env_int("OPENCLAW_DEFAULT_GENERATION_TIMEOUT", 1800),
             comfy_host=os.environ.get("OPENCLAW_COMFYUI_HOST", "127.0.0.1"),
             comfy_port=env_int("OPENCLAW_COMFYUI_PORT", 8000),
             comfy_root_dir=comfy_root_dir,
@@ -350,6 +350,7 @@ class BrokerState:
             "last_error": self.last_error,
             "comfy_running": self.comfy_is_ready(),
             "llama_running": self.llama_is_ready(),
+            "whisper_running": self.whisper_is_running(),
             "comfy_app_dir": str(self.config.comfy_app_dir) if self.config.comfy_app_dir else None,
         }
 
@@ -528,7 +529,10 @@ class BrokerState:
 
         with self.swap_lock:
             llama_was_running = self.llama_is_ready()
-            self._log(f"Starting batch of {len(batch)} job(s); llama_running={llama_was_running}")
+            whisper_was_running = self.whisper_is_running()
+            self._log(f"Starting batch of {len(batch)} job(s); llama_running={llama_was_running}, whisper_running={whisper_was_running}")
+            if whisper_was_running:
+                self._stop_whisper_server()
             if llama_was_running:
                 self._log("Stopping llama-server to free VRAM")
                 self._stop_llama_server()
@@ -562,6 +566,11 @@ class BrokerState:
                         restore_error = f"Failed to restore llama-server: {exc}"
                         self.last_error = restore_error
                         self._log(restore_error)
+                if whisper_was_running:
+                    try:
+                        self._start_whisper_server()
+                    except Exception as exc:
+                        self._log(f"Warning: failed to restart whisper-server: {exc}")
 
         if restore_error:
             for job in batch:
@@ -651,6 +660,56 @@ class BrokerState:
             except Exception:
                 pass
             self._comfy_log_fh = None
+
+    # -- Whisper server lifecycle (free RAM during ComfyUI batches) ----------
+
+    _WHISPER_PORT = 8787
+
+    def whisper_is_running(self) -> bool:
+        return url_ok(f"http://127.0.0.1:{self._WHISPER_PORT}/health", timeout=2.0)
+
+    def _stop_whisper_server(self) -> None:
+        if not self.whisper_is_running():
+            return
+        self._log("Stopping whisper-server to free RAM")
+        # Kill the Python process listening on the whisper port
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"Get-NetTCPConnection -LocalPort {self._WHISPER_PORT} -ErrorAction SilentlyContinue "
+             f"| Select-Object -ExpandProperty OwningProcess -Unique "
+             f"| ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}"],
+            capture_output=True, text=True,
+            creationflags=CREATE_NO_WINDOW, check=False,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if not self.whisper_is_running():
+                self._log("whisper-server stopped")
+                return
+            time.sleep(0.5)
+        self._log("Warning: whisper-server did not stop in time")
+
+    def _start_whisper_server(self) -> None:
+        if self.whisper_is_running():
+            return
+        whisper_script = Path(__file__).resolve().parent / "whisper-server.py"
+        if not whisper_script.exists():
+            self._log(f"whisper-server.py not found at {whisper_script}, skipping")
+            return
+        self._log("Starting whisper-server")
+        py_exe = shutil.which("py") or shutil.which("python")
+        if not py_exe:
+            self._log("Warning: python launcher not found, cannot start whisper-server")
+            return
+        args = [py_exe, "-3.12", str(whisper_script), "--model", "medium"]
+        subprocess.Popen(
+            args,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        # Don't wait for it — whisper loads lazily on first request
+        self._log("whisper-server launch requested")
+
+    # -- llama-server lifecycle -----------------------------------------------
 
     def _stop_llama_server(self) -> None:
         if self.llama_is_ready():
@@ -792,10 +851,18 @@ class BrokerState:
 
         deadline = time.time() + job.timeout_seconds
         last_seen = None
+        poll_errors = 0
         while time.time() < deadline:
             if self.comfy_process and self.comfy_process.poll() is not None:
                 raise RuntimeError(f"ComfyUI process died (exit code {self.comfy_process.returncode}) while waiting for prompt {prompt_id}")
-            history = request_json("GET", f"{self.config.comfy_base_url}/history/{prompt_id}", timeout=15)
+            try:
+                history = request_json("GET", f"{self.config.comfy_base_url}/history/{prompt_id}", timeout=30)
+            except Exception as poll_exc:
+                poll_errors += 1
+                if poll_errors <= 3 or poll_errors % 10 == 0:
+                    self._log(f"Poll error #{poll_errors} for prompt {prompt_id}: {poll_exc}")
+                time.sleep(2)
+                continue
             if history:
                 record = history.get(prompt_id)
                 if record is None and len(history) == 1:
@@ -810,7 +877,10 @@ class BrokerState:
                     outputs = self._extract_outputs(record)
                     if outputs:
                         self._wait_for_output_files(outputs)
-                        self._log(f"Prompt {prompt_id} finished with {len(outputs)} output file(s)")
+                        if poll_errors:
+                            self._log(f"Prompt {prompt_id} finished with {len(outputs)} output file(s) ({poll_errors} transient poll errors)")
+                        else:
+                            self._log(f"Prompt {prompt_id} finished with {len(outputs)} output file(s)")
                         return {
                             "job_id": job.job_id,
                             "prompt_id": prompt_id,
