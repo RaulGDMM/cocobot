@@ -103,9 +103,8 @@ In this smoky cabaret
 3. **Variaciones**: Genera múltiples versiones del mismo prompt con seeds diferentes
 4. **Instrumental**: Deja `--lyrics` vacío para música sin voz
 5. **Calidad**: 
-   - `--quality xl-merge` (default): XL SFT+Turbo merge (task arithmetic α=0.5). Same 8 steps as turbo but blended with SFT weights — less artifacts, better structure. Community reports ~30% improvement over pure turbo.
-   - `--quality xl-turbo`: XL 4B decoder + 4B encoder, turbo mode (8 steps, CFG 1.0). Fast, great quality.
-   - `--quality xl-sft`: XL 4B decoder + 4B encoder, SFT mode (50 steps, CFG 7.0, **APG guidance**). Best detail & prompt adherence, slower.
+   - `--quality xl-turbo` (default): XL 4B decoder + 4B encoder, turbo mode (8 steps, CFG 1.0). Fast, great quality.
+   - `--quality xl-merge`: XL SFT+Turbo merge (task arithmetic α=0.5). Same 8 steps as turbo but blended with SFT weights — less artifacts, better structure. Experimental.
    - `--quality high`: 2B base turbo + 4B encoder split. Original model.
    - `--quality standard`: AIO checkpoint con encoder más pequeño (más rápido, menor calidad)
 6. **Tags duplicados**: Intenta usar los mismos tags en descripción de canción y caption de música para consistencia

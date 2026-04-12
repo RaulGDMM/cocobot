@@ -36,10 +36,7 @@ DEFAULT_LANGUAGE = "es"
 DEFAULT_KEY = "C major"
 DEFAULT_TIMESIG = "4"
 
-# SFT (non-turbo) defaults — more steps & higher CFG for best quality
-SFT_DEFAULT_STEPS = 50
-SFT_DEFAULT_CFG = 7.0
-SFT_MAX_STEPS = 100
+
 
 # Split 4B models (high quality — larger text encoder, 2B base)
 MODEL_UNET = "acestep_v1.5_turbo.safetensors"
@@ -49,7 +46,6 @@ MODEL_VAE = "ace_1.5_vae.safetensors"
 
 # XL models (4B decoder — higher quality audio)
 MODEL_XL_TURBO = "acestep_v1.5_xl_turbo_bf16.safetensors"
-MODEL_XL_SFT = "acestep_v1.5_xl_sft_bf16.safetensors"
 MODEL_XL_MERGE = "acestep_v1.5_xl_merge_sft_turbo_ta_0.5.safetensors"
 
 # AIO checkpoint (standard quality — bundled small encoder)
@@ -59,7 +55,6 @@ MODEL_AIO = "ace_step_1.5_turbo_aio.safetensors"
 QUALITY_MODELS: dict[str, str] = {
     "high": MODEL_UNET,
     "xl-turbo": MODEL_XL_TURBO,
-    "xl-sft": MODEL_XL_SFT,
     "xl-merge": MODEL_XL_MERGE,
 }
 
@@ -124,25 +119,16 @@ def build_song_workflow(
 ) -> dict[str, object]:
     """Build an ACE Step 1.5 song generation workflow (API format).
 
-    Uses the AceStepSFTGenerate all-in-one node which implements APG
-    (Adaptive Projected Guidance) for significantly cleaner audio compared
-    to standard CFG.  APG is only active for SFT models (cfg > 1.0);
-    turbo models bypass guidance entirely.
+    Uses the AceStepSFTGenerate all-in-one node for generation.
     """
 
-    is_sft = quality == "xl-sft"
     use_reference = reference_audio is not None
 
     # Select diffusion model based on quality tier
     unet_name = QUALITY_MODELS.get(quality, MODEL_UNET)
 
-    # APG guidance for SFT (produces cleaner audio than standard CFG).
-    # Turbo models use cfg=1.0 so guidance mode is irrelevant, but we
-    # set standard_cfg to avoid any overhead.
-    guidance_mode = "apg" if is_sft else "standard_cfg"
-
-    # SFT uses shift=1.0, turbo uses shift=3.0
-    shift = 1.0 if is_sft else 3.0
+    guidance_mode = "standard_cfg"
+    shift = 3.0
 
     has_lyrics = bool(lyrics and lyrics.strip() and lyrics.strip().lower() != "[instrumental]")
 
@@ -247,14 +233,13 @@ def build_edit_workflow(
 ) -> dict[str, object]:
     """Build an ACE Step 1.5 song EDIT workflow (partial denoise on encoded original).
 
-    Uses the AceStepSFTGenerate all-in-one node with APG guidance and
+    Uses the AceStepSFTGenerate all-in-one node with
     latent_or_audio input for img2img-style editing.
     """
 
-    is_sft = quality == "xl-sft"
     unet_name = QUALITY_MODELS.get(quality, MODEL_UNET)
-    guidance_mode = "apg" if is_sft else "standard_cfg"
-    shift = 1.0 if is_sft else 3.0
+    guidance_mode = "standard_cfg"
+    shift = 3.0
 
     has_lyrics = bool(lyrics and lyrics.strip() and lyrics.strip().lower() != "[instrumental]")
 
@@ -742,8 +727,8 @@ def main() -> int:
     parser.add_argument("--key", default=DEFAULT_KEY, help=f"Key and scale (e.g. 'E minor', 'C major', default '{DEFAULT_KEY}')")
     parser.add_argument("--timesig", default=DEFAULT_TIMESIG, choices=TIMESIG_OPTIONS, help=f"Time signature (default {DEFAULT_TIMESIG})")
     parser.add_argument("--reference-audio", default=None, help="Reference audio file for style/timbre transfer (wav/mp3/ogg/flac/m4a)")
-    parser.add_argument("--quality", choices=["xl-sft", "xl-turbo", "xl-merge", "high", "standard"], default="xl-merge",
-                        help="Quality preset: xl-merge=XL SFT+Turbo merge (default, 8 steps, best of both), xl-turbo=XL 4B decoder turbo (fast+quality), xl-sft=XL 4B decoder SFT (50 steps, APG), high=2B split, standard=AIO")
+    parser.add_argument("--quality", choices=["xl-turbo", "xl-merge", "high", "standard"], default="xl-turbo",
+                        help="Quality preset: xl-turbo=XL 4B decoder turbo (default, 8 steps), xl-merge=XL SFT+Turbo merge (8 steps, experimental), high=2B split, standard=AIO")
     parser.add_argument("--format", choices=["mp3", "flac"], default="mp3", help="Output audio format: mp3=320kbps lossy (default), flac=lossless")
     parser.add_argument("--count", "-n", type=int, default=1, help="Number of songs to generate in one batch (default 1)")
     parser.add_argument("--seed", type=int, default=None, help="Seed for reproducibility (random by default)")
@@ -781,19 +766,11 @@ def main() -> int:
     duration = max(1.0, min(args.duration, 1000.0))
     bpm = max(10, min(args.bpm, 300))
 
-    # Resolve steps & CFG: SFT uses 50 steps / CFG 7.0, turbo uses 8 / 1.0
-    is_sft = args.quality == "xl-sft"
+    # Resolve steps
     if args.steps is not None:
-        max_steps = SFT_MAX_STEPS if is_sft else TURBO_MAX_STEPS
-        steps = max(1, min(args.steps, max_steps))
-    elif is_sft:
-        steps = SFT_DEFAULT_STEPS
+        steps = max(1, min(args.steps, TURBO_MAX_STEPS))
     else:
         steps = DEFAULT_STEPS
-
-    # Override CFG for SFT if user didn't explicitly set it
-    if is_sft and args.cfg == DEFAULT_CFG:
-        args.cfg = SFT_DEFAULT_CFG
 
     count = max(1, min(args.count, 10))
     seed = args.seed if args.seed is not None else int(time.time() * 1000) % 2147483647
