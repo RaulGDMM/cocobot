@@ -263,7 +263,8 @@ Language codes
 Notes (songs)
 
 - Uses ACE Step 1.5 XL Turbo with the 4B decoder and 4B text encoder by default (`--quality xl-turbo`, 8 steps, CFG 1.0). Fast generation with great quality.
-- `--quality xl-sft` uses 50 steps with CFG 7.0 and APG (Adaptive Projected Guidance) via the `AceStepSFTGenerate` custom node — highest quality, slower. Use when maximum audio fidelity matters.
+- `--quality xl-merge` uses the SFT+Turbo merged model (task arithmetic α=0.5). Same 8 steps as turbo but with blended SFT weights — less artifacts, fewer wrong notes, better structure. Community reports ~30% perceived improvement over pure turbo.
+- `--quality xl-sft` uses 50 steps with CFG 7.0 and APG (Adaptive Projected Guidance) via the `AceStepSFTGenerate` custom node — best detail & prompt adherence, slower. Use when maximum audio fidelity matters.
 - `--quality high` uses the original 2B base turbo model with 4B encoder split (8 steps).
 - `--quality standard` uses the AIO checkpoint with the smaller encoder (faster, lower quality). Only use as fallback.
 - Output format is MP3 at 320kbps. Compatible with Telegram and all players.

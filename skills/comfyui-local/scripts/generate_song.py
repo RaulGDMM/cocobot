@@ -50,6 +50,7 @@ MODEL_VAE = "ace_1.5_vae.safetensors"
 # XL models (4B decoder — higher quality audio)
 MODEL_XL_TURBO = "acestep_v1.5_xl_turbo_bf16.safetensors"
 MODEL_XL_SFT = "acestep_v1.5_xl_sft_bf16.safetensors"
+MODEL_XL_MERGE = "acestep_v1.5_xl_merge_sft_turbo_ta_0.5.safetensors"
 
 # AIO checkpoint (standard quality — bundled small encoder)
 MODEL_AIO = "ace_step_1.5_turbo_aio.safetensors"
@@ -59,6 +60,7 @@ QUALITY_MODELS: dict[str, str] = {
     "high": MODEL_UNET,
     "xl-turbo": MODEL_XL_TURBO,
     "xl-sft": MODEL_XL_SFT,
+    "xl-merge": MODEL_XL_MERGE,
 }
 
 KEYSCALE_OPTIONS = [
@@ -740,8 +742,8 @@ def main() -> int:
     parser.add_argument("--key", default=DEFAULT_KEY, help=f"Key and scale (e.g. 'E minor', 'C major', default '{DEFAULT_KEY}')")
     parser.add_argument("--timesig", default=DEFAULT_TIMESIG, choices=TIMESIG_OPTIONS, help=f"Time signature (default {DEFAULT_TIMESIG})")
     parser.add_argument("--reference-audio", default=None, help="Reference audio file for style/timbre transfer (wav/mp3/ogg/flac/m4a)")
-    parser.add_argument("--quality", choices=["xl-sft", "xl-turbo", "high", "standard"], default="xl-turbo",
-                        help="Quality preset: xl-turbo=XL 4B decoder turbo (default, fast+quality), xl-sft=XL 4B decoder SFT (50 steps, APG), high=2B split, standard=AIO")
+    parser.add_argument("--quality", choices=["xl-sft", "xl-turbo", "xl-merge", "high", "standard"], default="xl-turbo",
+                        help="Quality preset: xl-turbo=XL 4B decoder turbo (default, fast+quality), xl-merge=XL SFT+Turbo merge (8 steps, best of both), xl-sft=XL 4B decoder SFT (50 steps, APG), high=2B split, standard=AIO")
     parser.add_argument("--format", choices=["mp3", "flac"], default="mp3", help="Output audio format: mp3=320kbps lossy (default), flac=lossless")
     parser.add_argument("--count", "-n", type=int, default=1, help="Number of songs to generate in one batch (default 1)")
     parser.add_argument("--seed", type=int, default=None, help="Seed for reproducibility (random by default)")
