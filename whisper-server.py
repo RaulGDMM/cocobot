@@ -42,6 +42,7 @@ def get_model(model_name: str):
 class WhisperHandler(BaseHTTPRequestHandler):
     """HTTP handler for /transcribe endpoint."""
 
+    protocol_version = "HTTP/1.1"
     model_name = "medium"
 
     def do_POST(self):
@@ -129,10 +130,12 @@ class WhisperHandler(BaseHTTPRequestHandler):
                     "processing_time": round(elapsed, 2),
                 }
 
+            body = json.dumps(result, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            self.wfile.write(body)
 
             print(f"[whisper] Transcribed {info.duration:.1f}s audio in {elapsed:.1f}s: {text[:80]}...")
 
@@ -143,14 +146,16 @@ class WhisperHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({
+            body = json.dumps({
                 "status": "ok",
                 "model": self.model_name,
                 "loaded": _model is not None,
-            }).encode("utf-8"))
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_error(404, "Not Found")
 
